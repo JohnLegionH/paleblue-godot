@@ -18,6 +18,7 @@ import argparse
 import importlib.util
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -98,11 +99,8 @@ def this_scons_command():
 def steps(targets, repo, deps, jobs, scons, python):
     """The commands to run, in order, as (name, command, time limit in seconds)."""
     repo = Path(repo)
-    wanted = []
-    for target in targets:
-        wanted += [t for t in GROUPS.get(target, [target]) if t not in wanted]
     result = []
-    for target in wanted:
+    for target in expand(targets):
         result.append((target, scons + ["-C", str(repo)] + scons_args(target, deps, jobs), 3600))
         if target == "editor":
             editor = repo / "bin" / "godot.windows.editor.double.x86_64.mono.console.exe"
@@ -115,6 +113,36 @@ def steps(targets, repo, deps, jobs, scons, python):
     return result
 
 
+def expand(targets):
+    wanted = []
+    for target in targets:
+        wanted += [t for t in GROUPS.get(target, [target]) if t not in wanted]
+    return wanted
+
+
+def needs_dotnet(targets):
+    return "editor" in expand(targets)
+
+
+def run_limited(command, environment, limit):
+    """Run a command. Past its limit, end it with every process it started and return 124."""
+    windows = os.name == "nt"
+    process = subprocess.Popen(command, env=environment, start_new_session=not windows)
+    try:
+        return process.wait(timeout=limit)
+    except BaseException as problem:
+        # Ending only the direct child would leave compilers running and writing into the tree.
+        if windows:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=60)
+        if not isinstance(problem, subprocess.TimeoutExpired):
+            raise
+        print(f"stopped after {limit} s: {command[0]}", flush=True)
+        return 124
+
+
 def run(targets, deps, jobs, dry_run=False):
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", MSBUILDDISABLENODEREUSE="1", UseSharedCompilation="false")
     scons = this_scons_command()
@@ -125,7 +153,7 @@ def run(targets, deps, jobs, dry_run=False):
         if name == "assemblies":
             (REPO / "bin" / "nupkgs").mkdir(parents=True, exist_ok=True)
         start = time.monotonic()
-        code = subprocess.run(command, env=environment, timeout=limit).returncode
+        code = run_limited(command, environment, limit)
         print(f"== {name}: exit {code}, {time.monotonic() - start:.0f} s", flush=True)
         if code != 0:
             return code
@@ -139,7 +167,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=12)
     parser.add_argument("--dry-run", action="store_true", help="print the commands only")
     args = parser.parse_args()
-    if not shutil.which("dotnet") and "editor" in args.targets:
+    if needs_dotnet(args.targets) and not shutil.which("dotnet"):
         parser.error("dotnet is not on PATH")
     return run(args.targets, args.deps.resolve(), args.jobs, args.dry_run)
 

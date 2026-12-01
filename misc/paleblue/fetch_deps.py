@@ -62,7 +62,7 @@ def keep_instead_of_remove(path, *args, **kwargs):
 
 
 def _refuse_tree_removal(path, *args, **kwargs):
-    raise SystemExit(f"already installed, and nothing is deleted here: move {path} aside and run again")
+    raise SystemExit(f"{path} exists and nothing is deleted here: move the whole packs folder aside and run again")
 
 
 def _run_script(script):
@@ -115,7 +115,7 @@ def main():
         for archive, facts in write_manifest(folder).items():
             print(f"{facts['sha256']}  {facts['bytes']:>11}  {archive}")
     if failed:
-        print("FAILED: " + ", ".join(failed) + " (build.py leaves a missing pack off)", file=sys.stderr)
+        print("FAILED: " + ", ".join(failed) + ". Move the packs folder aside before trying again.", file=sys.stderr)
         return 1
     print(f"Packs are in {folder}")
     return 0

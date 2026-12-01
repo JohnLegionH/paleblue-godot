@@ -118,20 +118,25 @@ def changed_files(repo, older, newer):
 
 def plan(repo, target):
     base, ours, target = resolve(repo, BASE), resolve(repo, OURS), resolve(repo, target)
-    changed = changed_files(repo, base, target)
+    # What is new to our branch. godot-4.8 may already have moved, if a merge was aborted.
+    merged = git(repo, "merge-base", ours, target)[0]
+    changed = changed_files(repo, merged, target)
+    before, after = pins(repo, merged), pins(repo, target)
     return {
         "base": base,
+        "merged": merged,
         "ours": ours,
         "target": target,
         "fast_forward": is_ancestor(repo, base, target),
-        "new_commits": int(git(repo, "rev-list", "--count", f"{base}..{target}")[0]),
+        "new_commits": int(git(repo, "rev-list", "--count", f"{merged}..{target}")[0]),
         "changed": changed,
         "watched": [path for path in WATCHED if path in changed],
         "conflicts": merge_conflicts(repo, ours, target),
-        "version_before": version_of(repo, base),
+        "version_before": version_of(repo, merged),
         "version_after": version_of(repo, target),
-        "pins_before": pins(repo, base),
-        "pins_after": pins(repo, target),
+        "pins_before": before,
+        "pins_after": after,
+        "pins_changed": [name for name in after if after[name] != before[name]],
     }
 
 
@@ -142,6 +147,11 @@ def apply(repo, target, name):
         raise Stop("there is uncommitted work: commit it first")
     if git(repo, "rev-parse", "--abbrev-ref", "HEAD")[0] != OURS:
         raise Stop(f"check out {OURS} first")
+    if not git(repo, "for-each-ref", "--count=1", "--contains", target, "refs/remotes/upstream")[0]:
+        raise Stop(f"{target} is not on any upstream branch: {BASE} only ever holds upstream's own commits")
+    series = BASE.split("-", 1)[1]
+    if series_of(repo, target) != series:
+        raise Stop(f"{target} is version {version_of(repo, target)}, not {series}")
     if not is_ancestor(repo, BASE, target):
         raise Stop(f"{BASE} cannot fast-forward to {target}: it holds commits the release does not")
     # A fetch from this repository into a branch is refused by git unless it is a fast-forward.
@@ -156,18 +166,19 @@ def apply(repo, target, name):
 
 
 def report(repo, facts):
-    print(f"{BASE}: {facts['base']} ({facts['version_before']})")
+    print(f"{BASE}: {facts['base']}")
+    print(f"last upstream commit in {OURS}: {facts['merged']} ({facts['version_before']})")
     print(f"target:    {facts['target']} ({facts['version_after']})")
     print(f"{OURS}: {facts['ours']}")
     print(f"fast-forward of {BASE}: {'yes' if facts['fast_forward'] else 'NO - stop here'}")
     print(f"new upstream commits: {facts['new_commits']}, files changed: {len(facts['changed'])}")
-    for line in git(repo, "log", "--first-parent", "--format=  %h %s", f"{facts['base']}..{facts['target']}")[0].splitlines():
+    for line in git(repo, "log", "--first-parent", "--format=  %h %s", f"{facts['merged']}..{facts['target']}")[0].splitlines():
         print(line)
     print("watched files changed: " + (", ".join(facts["watched"]) or "none"))
     for name, after in facts["pins_after"].items():
         before = facts["pins_before"][name]
         print(f"pack pin {name}: {before}" + ("" if before == after else f" -> {after}  (fetch the packs again)"))
-    ours = set(changed_files(repo, facts["base"], facts["ours"]))
+    ours = set(changed_files(repo, facts["merged"], facts["ours"]))
     print("files changed both here and upstream: " + (", ".join(sorted(ours & set(facts["changed"]))) or "none"))
     print("merge conflicts: " + (", ".join(facts["conflicts"]) or "none"))
 
@@ -202,9 +213,11 @@ def main():
             return 0
         # Asked of our branch, not godot-4.8: that one has already moved if a merge was aborted.
         if is_ancestor(REPO, facts["target"], facts["ours"]):
-            print("Nothing new to merge.")
+            print("Nothing new to merge. If the last rebuild failed, run build.py all.")
             return 0
         conflicts = apply(REPO, target, facts["version_after"] if args.target == facts["target"] else args.target)
+        if not conflicts and (REPO / ".gitmodules").is_file():
+            git(REPO, "submodule", "update", "--init")
     except Stop as stop:
         print(f"STOPPED: {stop}", file=sys.stderr)
         return 2
@@ -213,10 +226,12 @@ def main():
         print("Resolve and commit them, then run build.py all. `git merge --abort` undoes the merge.", file=sys.stderr)
         return 3
     print(f"Merged. {BASE} and {OURS} are not pushed.")
-    if (REPO / ".gitmodules").is_file():
-        git(REPO, "submodule", "update", "--init")
     if args.no_build:
         return 0
+    if facts["pins_changed"]:
+        print("NOT rebuilt: these pack versions changed: " + ", ".join(facts["pins_changed"]), file=sys.stderr)
+        print("Move the packs folder aside, run fetch_deps.py, then build.py all.", file=sys.stderr)
+        return 4
     code = build.run(["all"], build.default_packs(), 12)
     if code != 0:
         print("The rebuild FAILED: do not push until it builds.", file=sys.stderr)

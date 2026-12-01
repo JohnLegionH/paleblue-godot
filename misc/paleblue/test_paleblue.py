@@ -5,11 +5,14 @@
 The release tests make small repositories in the system temporary folder (set TEMP to choose where).
 """
 
+import contextlib
+import io
 import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import build
 import fetch_deps
@@ -212,6 +215,29 @@ class Release(unittest.TestCase):
         before = self.refs()
         with self.assertRaises(release.Stop):
             release.apply(self.repo, target, "4.8-test")
+        self.assertEqual(self.refs(), before)
+
+    def run_main(self, *arguments):
+        # main() rebuilds the engine after a merge. A test must never reach the real build, whatever it passes.
+        no_build = mock.patch.object(release.build, "run", side_effect=AssertionError("reached the real build"))
+        with no_build, mock.patch.object(release, "REPO", self.repo):
+            with mock.patch("sys.argv", ["release.py", *arguments]):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    return release.main()
+
+    def test_apply_again_after_an_aborted_merge_still_merges(self):
+        target = self.commit({"ours.txt": "upstream\n"}, "same file")
+        self.git("switch", "-q", "paleblue-4.8")
+        options = [target, "--apply", "--no-fetch", "--no-build"]
+        self.assertEqual(self.run_main(*options), 3)
+        self.git("merge", "--abort")
+        self.assertEqual(self.run_main(*options), 3)
+
+    def test_default_run_moves_nothing(self):
+        target = self.commit({"engine.txt": "two\n"}, "up")
+        self.git("switch", "-q", "paleblue-4.8")
+        before = self.refs()
+        self.assertEqual(self.run_main(target, "--no-fetch"), 0)
         self.assertEqual(self.refs(), before)
 
     def test_apply_reports_conflicts_and_leaves_them_to_resolve(self):

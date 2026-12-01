@@ -1,0 +1,230 @@
+# Copyright (c) 2026 Legion Builds
+# SPDX-License-Identifier: MIT
+"""Tests for the fork's scripts. They need git and Python only: no engine, compiler or network.
+
+The release tests make small repositories in the system temporary folder (set TEMP to choose where).
+"""
+
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import build
+import fetch_deps
+import release
+
+
+def make_packs(root, mesa=True, agility=True, accesskit=True):
+    root = Path(root)
+    if mesa:
+        (root / "mesa-x86_64-msvc" / "bin").mkdir(parents=True)
+    if agility:
+        folder = root / "agility_sdk" / "build" / "native" / "bin" / "x64"
+        folder.mkdir(parents=True)
+        (folder / "D3D12Core.dll").write_bytes(b"x")
+    if accesskit:
+        (root / "accesskit" / "include").mkdir(parents=True)
+
+
+class BuildArguments(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.deps = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_fixed_flags(self):
+        args = build.scons_args("template_release", self.deps, 12)
+        for flag in [
+            "platform=windows",
+            "target=template_release",
+            "precision=double",
+            "module_mono_enabled=yes",
+            "angle=no",
+            "use_pix=no",
+            "-j12",
+        ]:
+            self.assertIn(flag, args)
+
+    def test_packs_off_when_absent(self):
+        args = build.scons_args("editor", self.deps, 12)
+        self.assertIn("d3d12=no", args)
+        self.assertIn("accesskit=no", args)
+
+    def test_packs_on_when_present(self):
+        make_packs(self.deps)
+        args = build.scons_args("template_debug", self.deps, 12)
+        self.assertIn("d3d12=yes", args)
+        self.assertIn("accesskit=yes", args)
+        self.assertIn("mesa_libs=" + (self.deps / "mesa").as_posix(), args)
+        self.assertIn("agility_sdk_path=" + (self.deps / "agility_sdk").as_posix(), args)
+        self.assertIn("accesskit_sdk_path=" + (self.deps / "accesskit").as_posix(), args)
+
+    def test_d3d12_without_agility_sdk_names_no_folder(self):
+        make_packs(self.deps, agility=False)
+        args = build.scons_args("template_debug", self.deps, 12)
+        self.assertIn("d3d12=yes", args)
+        self.assertIn("agility_sdk_path=", args)
+
+    def test_one_pack_does_not_turn_on_the_other(self):
+        make_packs(self.deps, mesa=False, agility=False)
+        args = build.scons_args("editor", self.deps, 12)
+        self.assertIn("d3d12=no", args)
+        self.assertIn("accesskit=yes", args)
+
+    def test_unknown_target_is_refused(self):
+        with self.assertRaises(ValueError):
+            build.scons_args("template", self.deps, 12)
+
+
+class SconsInterpreter(unittest.TestCase):
+    def test_current_python_when_it_has_zstandard(self):
+        command = build.scons_command("py", True, None, "sitedir")
+        self.assertEqual(command, ["py", "-m", "SCons"])
+
+    def test_conda_runs_the_installed_scons_without_zstandard(self):
+        command = build.scons_command("py", False, "conda-py", "sitedir")
+        self.assertEqual(command[0], "conda-py")
+        self.assertEqual(Path(command[1]).name, "run_scons.py")
+        self.assertEqual(command[2], "sitedir")
+
+    def test_refuses_when_neither_has_zstandard(self):
+        with self.assertRaises(RuntimeError):
+            build.scons_command("py", False, None, "sitedir")
+
+
+class EditorSteps(unittest.TestCase):
+    def test_editor_gets_glue_and_assemblies_and_templates_do_not(self):
+        repo = Path("repo")
+        names = [step[0] for step in build.steps(["editor"], repo, Path("deps"), 12, ["scons"], "py")]
+        self.assertEqual(names, ["editor", "glue", "assemblies"])
+        names = [step[0] for step in build.steps(["templates"], repo, Path("deps"), 12, ["scons"], "py")]
+        self.assertEqual(names, ["template_debug", "template_release"])
+
+
+class DepsFolder(unittest.TestCase):
+    def test_refuses_the_system_drive(self):
+        with self.assertRaises(ValueError):
+            fetch_deps.check_deps_root("C:\\Users\\example\\deps", system_drive="C:")
+
+    def test_accepts_another_drive(self):
+        fetch_deps.check_deps_root("E:\\deps", system_drive="C:")
+
+    def test_environment_keeps_the_packs_out_of_the_profile(self):
+        env = fetch_deps.script_environment({"LOCALAPPDATA": "C:\\x", "MSYSTEM": "MINGW64"}, Path("E:/deps"))
+        self.assertEqual(Path(env["LOCALAPPDATA"]), Path("E:/deps"))
+        self.assertNotIn("MSYSTEM", env)
+
+    def test_remove_keeps_the_file_aside(self):
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / "pack.zip"
+            archive.write_bytes(b"one")
+            fetch_deps.keep_instead_of_remove(archive)
+            archive.write_bytes(b"two")
+            fetch_deps.keep_instead_of_remove(archive)
+            kept = sorted(p.read_bytes() for p in Path(folder).iterdir())
+            self.assertFalse(archive.exists())
+            self.assertEqual(kept, [b"one", b"two"])
+
+
+class Release(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.repo = Path(self.tmp.name)
+        self.git("init", "-q", "-b", "upstream-line")
+        self.git("config", "user.name", "Test User")
+        self.git("config", "user.email", "test@example.org")
+        self.git("config", "core.autocrlf", "false")
+        self.base = self.commit({"version.py": version(8, "rc"), "engine.txt": "one\n"}, "base")
+        self.git("branch", "godot-4.8")
+        self.git("switch", "-q", "-c", "paleblue-4.8")
+        self.ours = self.commit({"ours.txt": "fork\n"}, "fork change")
+        self.git("switch", "-q", "upstream-line")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def commit(self, files, message):
+        for name, text in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, newline="\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def refs(self):
+        return self.git("for-each-ref", "--format=%(refname) %(objectname)")
+
+    def test_newest_commit_of_a_version_stops_before_the_next(self):
+        last = self.commit({"engine.txt": "two\n"}, "more 4.8")
+        self.commit({"version.py": version(9, "dev")}, "start 4.9")
+        self.commit({"engine.txt": "three\n"}, "4.9 work")
+        self.assertEqual(release.newest_commit_of(self.repo, "upstream-line", "4.8"), last)
+
+    def test_plan_reports_a_clean_update_and_moves_nothing(self):
+        target = self.commit({"engine.txt": "two\n", "misc/scripts/install_accesskit.py": 'ac_version = "9"\n'}, "up")
+        self.git("switch", "-q", "paleblue-4.8")
+        before = self.refs()
+        plan = release.plan(self.repo, target)
+        self.assertTrue(plan["fast_forward"])
+        self.assertEqual(plan["new_commits"], 1)
+        self.assertEqual(plan["conflicts"], [])
+        self.assertIn("misc/scripts/install_accesskit.py", plan["watched"])
+        self.assertEqual(self.refs(), before)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_plan_names_the_conflicting_file(self):
+        target = self.commit({"ours.txt": "upstream\n"}, "same file")
+        self.assertEqual(release.plan(self.repo, target)["conflicts"], ["ours.txt"])
+
+    def test_apply_moves_forward_and_merges(self):
+        target = self.commit({"engine.txt": "two\n"}, "up")
+        self.git("switch", "-q", "paleblue-4.8")
+        self.assertEqual(release.apply(self.repo, target, "4.8-test"), [])
+        self.assertEqual(self.git("rev-parse", "godot-4.8"), target)
+        parents = self.git("log", "-1", "--format=%P", "paleblue-4.8").split()
+        self.assertEqual(parents, [self.ours, target])
+
+    def test_apply_stops_when_not_a_fast_forward(self):
+        self.git("switch", "-q", "godot-4.8")
+        self.commit({"side.txt": "side\n"}, "not upstream")
+        self.git("switch", "-q", "upstream-line")
+        target = self.commit({"engine.txt": "two\n"}, "up")
+        self.git("switch", "-q", "paleblue-4.8")
+        before = self.refs()
+        with self.assertRaises(release.Stop):
+            release.apply(self.repo, target, "4.8-test")
+        self.assertEqual(self.refs(), before)
+
+    def test_apply_stops_on_uncommitted_work(self):
+        target = self.commit({"engine.txt": "two\n"}, "up")
+        self.git("switch", "-q", "paleblue-4.8")
+        (self.repo / "ours.txt").write_text("edited\n")
+        before = self.refs()
+        with self.assertRaises(release.Stop):
+            release.apply(self.repo, target, "4.8-test")
+        self.assertEqual(self.refs(), before)
+
+    def test_apply_reports_conflicts_and_leaves_them_to_resolve(self):
+        target = self.commit({"ours.txt": "upstream\n"}, "same file")
+        self.git("switch", "-q", "paleblue-4.8")
+        self.assertEqual(release.apply(self.repo, target, "4.8-test"), ["ours.txt"])
+        self.assertEqual(self.git("rev-parse", "paleblue-4.8"), self.ours)
+        self.assertIn("ours.txt", self.git("diff", "--name-only", "--diff-filter=U"))
+
+
+def version(minor, status):
+    return f'major = 4\nminor = {minor}\npatch = 0\nstatus = "{status}"\n'
+
+
+if __name__ == "__main__":
+    unittest.main()

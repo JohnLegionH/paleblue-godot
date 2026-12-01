@@ -1,3 +1,20 @@
+# paleblue-godot
+
+A fork of Godot 4.8 built with double precision, C# and
+[Voxel Tools](https://github.com/Zylann/godot_voxel). Our branch is `paleblue-4.8`.
+
+- [FORK-CHANGES.md](FORK-CHANGES.md): what differs from Godot, the build flags, the scripts, and how
+  the fork moves to a new Godot release.
+- [FORK-NOTICES.md](FORK-NOTICES.md): the build packs (Direct3D 12, AccessKit) and their licenses.
+
+To build on Windows, from the repository, with a Python that has SCons:
+
+    git submodule update --init
+    python misc/paleblue/fetch_deps.py
+    python misc/paleblue/build.py all
+
+Godot's own README follows.
+
 # Godot Engine
 
 <p align="center">

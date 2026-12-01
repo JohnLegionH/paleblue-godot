@@ -99,8 +99,12 @@ def main():
         return 0
 
     deps = args.deps.resolve()
-    check_deps_root(deps)
-    deps.mkdir(parents=True, exist_ok=True)
+    try:
+        check_deps_root(deps)
+        deps.mkdir(parents=True, exist_ok=True)
+    except (ValueError, OSError) as problem:
+        print(f"STOPPED: {problem}", file=sys.stderr)
+        return 2
     env = script_environment(os.environ, deps)
 
     failed = []

@@ -35,8 +35,9 @@ Run them with a Python that has SCons. Paths below are relative to the repositor
    `misc/scripts/install_d3d12_sdk_windows.py` and `misc/scripts/install_accesskit.py` unmodified,
    with `LOCALAPPDATA` pointed at that folder. It keeps the downloaded archives as `*.kept` and
    writes their SHA-256 sums to `archives.json`. It does not replace installed packs: to fetch them
-   again, or after a fetch that failed partway, first move the whole `build_deps` folder aside. Do not
-   build with a folder left by a failed fetch.
+   again, or after a fetch that failed partway, first move the whole `build_deps` folder aside.
+   `build.py` stops on a pack that is only partly there: files missing, or a download still under its
+   own name.
 2. `python misc/paleblue/build.py templates` builds the debug and release export templates into
    `bin/`. `editor` builds the editor, then the .NET glue, assemblies and NuGet packages
    (`bin/nupkgs`); close the editor first. `all` does both. `--dry-run` prints the commands.

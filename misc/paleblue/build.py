@@ -30,6 +30,38 @@ REPO = Path(__file__).resolve().parents[2]
 TARGETS = ("editor", "template_debug", "template_release")
 GROUPS = {"templates": ["template_debug", "template_release"], "all": list(TARGETS)}
 
+# For each pack: the folders it may be in, the files a complete one has, and the names its archive has
+# while it is unfinished. Godot's install scripts remove an archive (fetch_deps.py renames it to *.kept)
+# only after unpacking it, so an archive under its own name means the fetch did not finish.
+PACKS = {
+    "Mesa NIR": (("mesa-x86_64-msvc", "mesa"), ("bin/libNIR.windows.x86_64.lib", "godot-mesa/VERSION.info"),
+                 ("godot-nir-static-x86_64-msvc-release.zip",)),
+    "AccessKit": (("accesskit",), ("include", "lib/windows/x86_64/msvc/static/accesskit.lib", "version"),
+                  ("accesskit.zip",)),
+    "Agility SDK": (("agility_sdk",), ("build/native/bin/x64/D3D12Core.dll",), ("Agility_SDK_*.nupkg",)),
+}
+
+
+class PackError(RuntimeError):
+    """A pack that is only partly there."""
+
+
+def has_pack(deps, name):
+    """True if the pack is complete, False if there is no trace of it. A partial one is an error."""
+    deps = Path(deps)
+    folders, files, archives = PACKS[name]
+    unfinished = [p.name for pattern in archives for p in deps.glob(pattern)]
+    found = [deps / folder for folder in folders if (deps / folder).is_dir()]
+    if not found and not unfinished:
+        return False
+    missing = [part for part in files if not (found and (found[0] / part).exists())]
+    if unfinished or missing:
+        problems = [f"unfinished download {', '.join(unfinished)}"] if unfinished else []
+        problems += [f"missing {', '.join(missing)}"] if missing else []
+        raise PackError(f"the {name} pack in {deps} is incomplete ({'; '.join(problems)}). "
+                        "Move the whole packs folder aside and run fetch_deps.py again.")
+    return True
+
 
 def default_packs():
     return fetch_deps.packs_folder(fetch_deps.default_deps_root())
@@ -48,9 +80,9 @@ def scons_args(target, deps, jobs):
         "use_pix=no",
     ]
     # SCons adds "-x86_64-msvc" to mesa_libs itself.
-    if (deps / "mesa-x86_64-msvc").is_dir() or (deps / "mesa").is_dir():
+    if has_pack(deps, "Mesa NIR"):
         agility = deps / "agility_sdk"
-        has_agility = (agility / "build" / "native" / "bin" / "x64" / "D3D12Core.dll").is_file()
+        has_agility = has_pack(deps, "Agility SDK")
         args += [
             "d3d12=yes",
             "mesa_libs=" + (deps / "mesa").as_posix(),
@@ -58,7 +90,7 @@ def scons_args(target, deps, jobs):
         ]
     else:
         args.append("d3d12=no")
-    if (deps / "accesskit" / "include").is_dir():
+    if has_pack(deps, "AccessKit"):
         args += ["accesskit=yes", "accesskit_sdk_path=" + (deps / "accesskit").as_posix()]
     else:
         args.append("accesskit=no")
@@ -144,8 +176,21 @@ def run_limited(command, environment, limit):
 
 
 def run(targets, deps, jobs, dry_run=False):
+    """Run the build steps. Returns an exit code; a problem is printed as one line, not raised."""
+    try:
+        return _run(targets, deps, jobs, dry_run)
+    except (RuntimeError, ValueError, OSError) as problem:
+        print(f"STOPPED: {problem}", file=sys.stderr, flush=True)
+        return 2
+    except KeyboardInterrupt:
+        print("STOPPED: interrupted", file=sys.stderr, flush=True)
+        return 130
+
+
+def _run(targets, deps, jobs, dry_run):
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", MSBUILDDISABLENODEREUSE="1", UseSharedCompilation="false")
     scons = this_scons_command()
+    # All steps are worked out first, so a bad pack stops the build before anything runs.
     for name, command, limit in steps(targets, REPO, deps, jobs, scons, sys.executable):
         print(f"== {name}: {subprocess.list2cmdline(command)}", flush=True)
         if dry_run:

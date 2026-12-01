@@ -212,10 +212,10 @@ index 62313d1d..547db231 100644
  
  	int get_thread_count() const;
 diff --git a/terrain/variable_lod/voxel_lod_terrain.cpp b/terrain/variable_lod/voxel_lod_terrain.cpp
-index 421208d7..0a39f7fe 100644
+index 421208d7..9c443b0b 100644
 --- a/terrain/variable_lod/voxel_lod_terrain.cpp
 +++ b/terrain/variable_lod/voxel_lod_terrain.cpp
-@@ -96,7 +96,26 @@ void copy_vlt_block_params(ShaderMaterial &src, ShaderMaterial &dst) {
+@@ -96,7 +96,35 @@ void copy_vlt_block_params(ShaderMaterial &src, ShaderMaterial &dst) {
  
  } // namespace
  
@@ -223,18 +223,27 @@ index 421208d7..0a39f7fe 100644
 +// What applying one mesh result has cost lately, so the time-spread queue can leave one that will not fit for the next
 +// frame. It is a moving average over the results, which are all applied on the one main thread.
 +uint32_t g_apply_mesh_cost_usec = 0;
++uint32_t g_apply_collision_cost_usec = 0;
++// Set by the result being applied when it builds a collision shape.
++bool g_apply_built_collision = false;
 +} // namespace
 +
 +uint32_t VoxelLodTerrain::ApplyMeshUpdateTask::get_estimated_cost_usec() const {
-+	// A result for a block with a collision shape costs more than the average; the margin is a quarter more.
-+	return g_apply_mesh_cost_usec + g_apply_mesh_cost_usec / 4;
++	// A result that builds a collision shape costs far more than one that does not, so each has its own average. The
++	// margin is a quarter more.
++	const bool has_collision = self->get_generate_collisions() && data.surfaces.surfaces.size() > 0 &&
++			(self->_collision_lod_count == 0 || data.lod < self->_collision_lod_count);
++	const uint32_t cost = has_collision ? g_apply_collision_cost_usec : g_apply_mesh_cost_usec;
++	return cost + cost / 4;
 +}
 +
  void VoxelLodTerrain::ApplyMeshUpdateTask::run(TimeSpreadTaskContext &ctx) {
 +	const uint64_t started = Time::get_singleton()->get_ticks_usec();
++	g_apply_built_collision = false;
 +	run_apply(ctx);
 +	const uint64_t cost = Time::get_singleton()->get_ticks_usec() - started;
-+	g_apply_mesh_cost_usec = uint32_t((uint64_t(g_apply_mesh_cost_usec) * 7 + cost) / 8);
++	uint32_t &average = g_apply_built_collision ? g_apply_collision_cost_usec : g_apply_mesh_cost_usec;
++	average = uint32_t((uint64_t(average) * 7 + cost) / 8);
 +	VoxelEngine::get_singleton().add_main_thread_time(VoxelEngine::STEP_SPREAD_MESH, cost);
 +}
 +
@@ -242,7 +251,7 @@ index 421208d7..0a39f7fe 100644
  	if (!VoxelEngine::get_singleton().is_volume_valid(volume_id)) {
  		// The node can have been destroyed while this task was still pending
  		ZN_PRINT_VERBOSE("Cancelling ApplyMeshUpdateTask, volume_id is invalid");
-@@ -1231,7 +1250,13 @@ void VoxelLodTerrain::process(float delta) {
+@@ -1231,7 +1259,13 @@ void VoxelLodTerrain::process(float delta) {
  	// process_block_loading_responses();
  
  	// TODO This could go into time spread tasks too
@@ -257,7 +266,7 @@ index 421208d7..0a39f7fe 100644
  
  #ifdef TOOLS_ENABLED
  	if (debug_is_draw_enabled() && is_visible_in_tree()) {
-@@ -1241,6 +1266,7 @@ void VoxelLodTerrain::process(float delta) {
+@@ -1241,6 +1275,7 @@ void VoxelLodTerrain::process(float delta) {
  
  	if (_update_data->task_is_complete) {
  		ZN_PROFILE_SCOPE();
@@ -265,7 +274,7 @@ index 421208d7..0a39f7fe 100644
  
  		apply_main_thread_update_tasks();
  
-@@ -1283,6 +1309,9 @@ void VoxelLodTerrain::process(float delta) {
+@@ -1283,6 +1318,9 @@ void VoxelLodTerrain::process(float delta) {
  			ZN_DELETE(task);
  			apply_main_thread_update_tasks();
  		}
@@ -275,10 +284,11 @@ index 421208d7..0a39f7fe 100644
  	}
  
  	// Do it after we change mesh block states so materials are updated
-@@ -2103,8 +2132,12 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
+@@ -2103,8 +2141,13 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
  		if (_collision_update_delay == 0 ||
  			static_cast<int>(now - block->last_collider_update_time) > _collision_update_delay) {
  			ZN_ASSERT(_mesher.is_valid());
++			g_apply_built_collision = true;
 +			const uint64_t collision_started = Time::get_singleton()->get_ticks_usec();
  			Ref<Shape3D> collision_shape = make_collision_shape_from_mesher_output(ob.surfaces, **_mesher);
  			set_block_collision_shape(*this, *block, collision_shape, now);
@@ -288,7 +298,7 @@ index 421208d7..0a39f7fe 100644
  			block->set_collision_enabled(collision_active);
  
  		} else {
-@@ -2326,12 +2359,12 @@ void VoxelLodTerrain::apply_detail_texture_update_to_block(
+@@ -2326,12 +2369,12 @@ void VoxelLodTerrain::apply_detail_texture_update_to_block(
  
  #endif
  
@@ -303,15 +313,23 @@ index 421208d7..0a39f7fe 100644
  
  	for (unsigned int lod_index = 0; lod_index < lod_count; ++lod_index) {
  		VoxelMeshMap<VoxelMeshBlockVLT> &mesh_map = _mesh_maps_per_lod[lod_index];
-@@ -2364,7 +2397,7 @@ void VoxelLodTerrain::process_deferred_collision_updates(uint32_t timeout_msec)
- 			}
+@@ -2361,11 +2404,12 @@ void VoxelLodTerrain::process_deferred_collision_updates(uint32_t timeout_msec)
  
- 			// We always process at least one, then we check the timeout
+ 				unordered_remove(deferred_collision_updates, i);
+ 				--i;
+-			}
+ 
+-			// We always process at least one, then we check the timeout
 -			if (get_ticks_msec() - then >= timeout_msec) {
-+			if (Time::get_singleton()->get_ticks_usec() - then >= timeout_usec) {
- 				return;
+-				return;
++				// We always build at least one, then we check the timeout. Only a shape that was built counts against
++				// it, so an entry that is not due yet does not hold back the ones behind it.
++				if (Time::get_singleton()->get_ticks_usec() - then >= timeout_usec) {
++					return;
++				}
  			}
  		}
+ 	}
 diff --git a/terrain/variable_lod/voxel_lod_terrain.h b/terrain/variable_lod/voxel_lod_terrain.h
 index ebc868a6..6198522a 100644
 --- a/terrain/variable_lod/voxel_lod_terrain.h

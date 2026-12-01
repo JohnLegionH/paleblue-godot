@@ -42,6 +42,11 @@ PACKS = {
 }
 
 
+# What a download is called until it is unpacked: every pack's, whichever processor it is for. Godot's script
+# fetches them one after another, so any of these left over means that later packs may never have been fetched.
+UNFINISHED = ("*.zip", "*.nupkg")
+
+
 class PackError(RuntimeError):
     """A pack that is only partly there."""
 
@@ -67,10 +72,24 @@ def default_packs():
     return fetch_deps.packs_folder(fetch_deps.default_deps_root())
 
 
+def check_fetch_finished(deps):
+    """Refuse a packs folder that a fetch left partway, whichever download it stopped at."""
+    deps = Path(deps)
+    left = sorted(p.name for pattern in UNFINISHED for p in deps.glob(pattern))
+    if (deps / fetch_deps.UNFINISHED_MARK).exists():
+        left.append(fetch_deps.UNFINISHED_MARK)
+    if left:
+        raise PackError(f"a fetch into {deps} did not finish ({', '.join(left)}). "
+                        "Move the whole packs folder aside and run fetch_deps.py again.")
+
+
 def scons_args(target, deps, jobs):
     if target not in TARGETS:
         raise ValueError(f"unknown target: {target}")
     deps = Path(deps)
+    for name in PACKS:
+        has_pack(deps, name)
+    check_fetch_finished(deps)
     args = [
         "platform=windows",
         f"target={target}",

@@ -25,6 +25,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPTS = {"d3d12": "install_d3d12_sdk_windows.py", "accesskit": "install_accesskit.py"}
+# Present in the packs folder from the start of a fetch until everything asked for has been fetched.
+UNFINISHED_MARK = "fetch-unfinished.txt"
 
 
 def default_deps_root():
@@ -107,6 +109,13 @@ def main():
         return 2
     env = script_environment(os.environ, deps)
 
+    folder = packs_folder(deps)
+    folder.mkdir(parents=True, exist_ok=True)
+    mark = folder / UNFINISHED_MARK
+    # A mark left by an earlier fetch stays whatever this one does: what that one missed may still be missing.
+    left_before = mark.exists()
+    mark.write_text("A fetch into this folder has not finished." + chr(10))
+
     failed = []
     for name in [args.only] if args.only else sorted(SCRIPTS):
         script = REPO / "misc" / "scripts" / SCRIPTS[name]
@@ -114,13 +123,14 @@ def main():
         if subprocess.run(command, env=env).returncode != 0:
             failed.append(name)
 
-    folder = packs_folder(deps)
     if folder.is_dir():
         for archive, facts in write_manifest(folder).items():
             print(f"{facts['sha256']}  {facts['bytes']:>11}  {archive}")
     if failed:
         print("FAILED: " + ", ".join(failed) + ". Move the packs folder aside before trying again.", file=sys.stderr)
         return 1
+    if not left_before:
+        keep_instead_of_remove(mark)
     print(f"Packs are in {folder}")
     return 0
 

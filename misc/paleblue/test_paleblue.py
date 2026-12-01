@@ -9,7 +9,9 @@ import contextlib
 import io
 import os
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -108,6 +110,29 @@ class EditorSteps(unittest.TestCase):
         self.assertEqual(names, ["template_debug", "template_release"])
 
 
+class Steps(unittest.TestCase):
+    def test_all_needs_dotnet_like_editor_does(self):
+        self.assertTrue(build.needs_dotnet(["all"]))
+        self.assertTrue(build.needs_dotnet(["editor"]))
+        self.assertFalse(build.needs_dotnet(["templates"]))
+
+    def test_a_step_past_its_limit_takes_its_children_with_it(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            beat = Path(folder) / "beat"
+            # The grandchild stands in for a compiler: it adds to a file until it is stopped (20 s at most).
+            grandchild = """
+import sys, time
+for _ in range(200):
+    open(sys.argv[1], 'a').write('.'); time.sleep(0.1)
+"""
+            child = "import subprocess, sys; subprocess.run([sys.executable, '-c', sys.argv[1], sys.argv[2]])"
+            code = build.run_limited([sys.executable, "-c", child, grandchild, str(beat)], dict(os.environ), 3)
+            self.assertNotEqual(code, 0)
+            size = beat.stat().st_size
+            time.sleep(1.5)  # a real wait: it shows that nothing is still writing
+            self.assertEqual(beat.stat().st_size, size)
+
+
 class DepsFolder(unittest.TestCase):
     def test_refuses_the_system_drive(self):
         with self.assertRaises(ValueError):
@@ -162,6 +187,8 @@ class Release(unittest.TestCase):
             path.write_text(text, newline="\n")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", message)
+        if self.git("rev-parse", "--abbrev-ref", "HEAD") == "upstream-line":
+            self.git("update-ref", "refs/remotes/upstream/master", "HEAD")
         return self.git("rev-parse", "HEAD")
 
     def refs(self):
@@ -239,6 +266,35 @@ class Release(unittest.TestCase):
         before = self.refs()
         self.assertEqual(self.run_main(target, "--no-fetch"), 0)
         self.assertEqual(self.refs(), before)
+
+    def assert_apply_refused(self, target):
+        self.git("switch", "-q", "paleblue-4.8")
+        before = self.refs()
+        with self.assertRaises(release.Stop):
+            release.apply(self.repo, target, "4.8-test")
+        self.assertEqual(self.refs(), before)
+
+    def test_apply_stops_on_a_commit_that_is_not_upstreams(self):
+        self.git("switch", "-q", "-c", "side", "paleblue-4.8")
+        self.assert_apply_refused(self.commit({"side.txt": "side\n"}, "our own work"))
+
+    def test_apply_stops_on_another_version(self):
+        self.assert_apply_refused(self.commit({"version.py": version(9, "dev")}, "start 4.9"))
+
+    def test_plan_still_warns_after_the_base_has_moved(self):
+        target = self.commit({"misc/scripts/install_accesskit.py": 'ac_version = "9"\n'}, "new pack")
+        self.git("branch", "-f", "godot-4.8", target)
+        facts = release.plan(self.repo, target)
+        self.assertEqual(facts["new_commits"], 1)
+        self.assertIn("misc/scripts/install_accesskit.py", facts["watched"])
+        self.assertEqual(facts["pins_changed"], ["ac_version"])
+
+    def test_apply_does_not_rebuild_on_old_packs(self):
+        target = self.commit({"misc/scripts/install_accesskit.py": 'ac_version = "9"\n'}, "new pack")
+        self.git("switch", "-q", "paleblue-4.8")
+        # run_main fails the test if the build is reached.
+        self.assertEqual(self.run_main(target, "--apply", "--no-fetch"), 4)
+        self.assertEqual(self.git("log", "-1", "--format=%P", "paleblue-4.8").split(), [self.ours, target])
 
     def test_apply_reports_conflicts_and_leaves_them_to_resolve(self):
         target = self.commit({"ours.txt": "upstream\n"}, "same file")

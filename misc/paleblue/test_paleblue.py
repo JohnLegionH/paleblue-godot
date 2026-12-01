@@ -116,6 +116,18 @@ class BuildArguments(unittest.TestCase):
     def test_an_unfinished_agility_sdk_archive_is_refused(self):
         self.assert_half_pack_refused(leftover="Agility_SDK_1.618.5.nupkg")
 
+    def test_another_processors_unfinished_mesa_download_is_refused(self):
+        # Godot's script fetches these before the one the build uses: a failure there leaves nothing else.
+        self.assert_half_pack_refused(remove="mesa-x86_64-msvc",
+                                      leftover="godot-nir-static-arm64-llvm-release.zip")
+
+    def test_an_unfinished_pix_download_is_refused(self):
+        self.assert_half_pack_refused(leftover="WinPixEventRuntime_1.0.240308001.nupkg")
+
+    def test_a_fetch_that_did_not_finish_is_refused(self):
+        # A download that fails before its file exists leaves no other trace.
+        self.assert_half_pack_refused(remove="agility_sdk", leftover="fetch-unfinished.txt")
+
     def test_a_kept_archive_is_not_unfinished(self):
         make_packs(self.deps)
         (self.deps / "godot-nir-static-x86_64-msvc-release.zip.kept").write_bytes(b"whole")
@@ -216,6 +228,30 @@ class PlainErrors(unittest.TestCase):
                 code, errors = self.quiet(fetch_deps.main)
         self.assertEqual(code, 2)
         self.assertIn("STOPPED:", errors)
+
+
+class FetchMarker(unittest.TestCase):
+    def fetch(self, folder, results):
+        codes = iter(results)
+
+        def fake(command, env):
+            (fetch_deps.packs_folder(folder)).mkdir(parents=True, exist_ok=True)
+            return subprocess.CompletedProcess(command, next(codes))
+
+        with mock.patch.object(fetch_deps.subprocess, "run", fake), mock.patch.dict(os.environ, {"SystemDrive": "Q:"}):
+            with mock.patch("sys.argv", ["fetch_deps.py", "--deps", str(folder)]):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    return fetch_deps.main()
+
+    def test_a_failed_fetch_leaves_the_mark_that_stops_a_build(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(self.fetch(Path(folder), [0, 1]), 1)
+            self.assertTrue((fetch_deps.packs_folder(folder) / "fetch-unfinished.txt").is_file())
+
+    def test_a_whole_fetch_leaves_no_mark(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(self.fetch(Path(folder), [0, 0]), 0)
+            self.assertFalse((fetch_deps.packs_folder(folder) / "fetch-unfinished.txt").exists())
 
 
 class DepsFolder(unittest.TestCase):

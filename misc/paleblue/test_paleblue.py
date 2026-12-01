@@ -23,14 +23,18 @@ import release
 
 def make_packs(root, mesa=True, agility=True, accesskit=True):
     root = Path(root)
+    files = []
     if mesa:
-        (root / "mesa-x86_64-msvc" / "bin").mkdir(parents=True)
+        files += ["mesa-x86_64-msvc/bin/libNIR.windows.x86_64.lib", "mesa-x86_64-msvc/godot-mesa/VERSION.info"]
     if agility:
-        folder = root / "agility_sdk" / "build" / "native" / "bin" / "x64"
-        folder.mkdir(parents=True)
-        (folder / "D3D12Core.dll").write_bytes(b"x")
+        files += ["agility_sdk/build/native/bin/x64/D3D12Core.dll"]
     if accesskit:
-        (root / "accesskit" / "include").mkdir(parents=True)
+        files += ["accesskit/include/accesskit.h", "accesskit/lib/windows/x86_64/msvc/static/accesskit.lib",
+                  "accesskit/version"]
+    for name in files:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
 
 
 class BuildArguments(unittest.TestCase):
@@ -79,6 +83,44 @@ class BuildArguments(unittest.TestCase):
         args = build.scons_args("editor", self.deps, 12)
         self.assertIn("d3d12=no", args)
         self.assertIn("accesskit=yes", args)
+
+    def assert_half_pack_refused(self, remove=None, leftover=None):
+        make_packs(self.deps)
+        if remove:
+            (self.deps / remove).rename(self.deps / "moved-aside")
+        if leftover:
+            (self.deps / leftover).write_bytes(b"half")
+        with self.assertRaises(RuntimeError):
+            build.scons_args("template_debug", self.deps, 12)
+
+    def test_a_mesa_folder_without_its_library_is_refused(self):
+        self.assert_half_pack_refused(remove="mesa-x86_64-msvc/bin/libNIR.windows.x86_64.lib")
+
+    def test_a_mesa_folder_without_its_version_is_refused(self):
+        self.assert_half_pack_refused(remove="mesa-x86_64-msvc/godot-mesa/VERSION.info")
+
+    def test_a_mesa_download_that_never_finished_is_refused(self):
+        # Godot's script removes (here: renames) an archive only after it has unpacked it.
+        self.assert_half_pack_refused(leftover="godot-nir-static-x86_64-msvc-release.zip")
+
+    def test_a_mesa_download_that_never_reached_a_folder_is_refused(self):
+        self.assert_half_pack_refused(remove="mesa-x86_64-msvc",
+                                      leftover="godot-nir-static-x86_64-msvc-release.zip")
+
+    def test_a_half_unpacked_accesskit_is_refused(self):
+        self.assert_half_pack_refused(remove="accesskit/lib/windows/x86_64/msvc/static/accesskit.lib")
+
+    def test_an_unfinished_accesskit_archive_is_refused(self):
+        self.assert_half_pack_refused(leftover="accesskit.zip")
+
+    def test_an_unfinished_agility_sdk_archive_is_refused(self):
+        self.assert_half_pack_refused(leftover="Agility_SDK_1.618.5.nupkg")
+
+    def test_a_kept_archive_is_not_unfinished(self):
+        make_packs(self.deps)
+        (self.deps / "godot-nir-static-x86_64-msvc-release.zip.kept").write_bytes(b"whole")
+        (self.deps / "accesskit.zip.kept").write_bytes(b"whole")
+        self.assertIn("d3d12=yes", build.scons_args("editor", self.deps, 12))
 
     def test_unknown_target_is_refused(self):
         with self.assertRaises(ValueError):
@@ -131,6 +173,49 @@ for _ in range(200):
             size = beat.stat().st_size
             time.sleep(1.5)  # a real wait: it shows that nothing is still writing
             self.assertEqual(beat.stat().st_size, size)
+
+
+class PlainErrors(unittest.TestCase):
+    """A problem is one line saying what to do, with an exit code: never a traceback."""
+
+    def quiet(self, function, *args):
+        errors = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+            try:
+                code = function(*args)
+            except Exception as problem:
+                self.fail(f"raised {type(problem).__name__}: {problem}")
+        return code, errors.getvalue()
+
+    def test_no_scons_is_reported(self):
+        with mock.patch.object(build, "this_scons_command", side_effect=RuntimeError("no SCons here")):
+            code, errors = self.quiet(build.run, ["editor"], Path("deps"), 12)
+        self.assertEqual(code, 2)
+        self.assertIn("STOPPED: no SCons here", errors)
+
+    def test_a_command_that_cannot_start_is_reported(self):
+        with mock.patch.object(build, "this_scons_command", return_value=["scons"]):
+            with mock.patch.object(build, "run_limited", side_effect=FileNotFoundError("not found: scons")):
+                code, errors = self.quiet(build.run, ["editor"], Path("deps"), 12)
+        self.assertEqual(code, 2)
+        self.assertIn("STOPPED:", errors)
+
+    def test_a_half_pack_is_reported_before_anything_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "accesskit.zip").write_bytes(b"half")
+            ran = mock.patch.object(build, "run_limited", side_effect=AssertionError("started a build"))
+            with ran, mock.patch.object(build, "this_scons_command", return_value=["scons"]):
+                code, errors = self.quiet(build.run, ["templates"], Path(folder), 12)
+        self.assertEqual(code, 2)
+        self.assertIn("accesskit", errors)
+
+    def test_a_packs_folder_on_the_system_drive_is_reported(self):
+        drive = mock.patch.dict(os.environ, {"SystemDrive": "C:"})
+        with drive, mock.patch("sys.argv", ["fetch_deps.py", "--deps", "C:\deps"]):
+            with mock.patch.object(Path, "resolve", lambda self: self):
+                code, errors = self.quiet(fetch_deps.main)
+        self.assertEqual(code, 2)
+        self.assertIn("STOPPED:", errors)
 
 
 class DepsFolder(unittest.TestCase):

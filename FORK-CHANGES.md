@@ -6,11 +6,12 @@ What the `paleblue-4.8` branch changes against `godot-4.8`, and why. One row per
 | Change | Why | License |
 |--------|-----|---------|
 | Submodule `modules/voxel`: [Zylann/godot_voxel](https://github.com/Zylann/godot_voxel) at `4b29b07817230bfc28a542b17e7d39a7ef5fcb91` (its `master` of 2026-11-19), unmodified | Voxel Tools, built as an engine module, for editable terrain with level of detail (`VoxelLodTerrain`) | MIT, Copyright (c) 2016-2024 Marc Gilleron; notice kept in `modules/voxel/LICENSE.md` |
+| `misc/paleblue/patches/voxel-main-thread-budget.patch`, applied to `modules/voxel` by `build.py` before it builds | Terrain's main-thread work stays near its time budget: (1) one budget for the whole frame, shared by the steps, instead of one budget per step; (2) the time-spread queue leaves a mesh result that is expected to end past the budget for the next frame, after it has run the first; (3) the deferred collision step was given its budget in microseconds where it counts milliseconds (2000 ms instead of 2 ms); (4) per-step main-thread timings of the slowest frames, read with `VoxelEngine.get_stats()["main_thread_worst"]` and cleared with `reset_main_thread_worst()` | MIT, as Voxel Tools; Copyright (c) 2026 Legion Builds for the changes |
 | `misc/paleblue/`: scripts that fetch the build packs, build the editor and export templates, and track Godot releases, with their tests | One repeatable way to build the fork and to move it to a new release | MIT, Copyright (c) 2026 Legion Builds |
 | `FORK-NOTICES.md` | Source, version and license of each build pack | Copyright (c) 2026 Legion Builds |
 | A section about the fork at the top of `README.md` | Points readers to the files above | as Godot |
 
-No engine source file is changed.
+No engine source file is changed; the only change to the Voxel Tools module is that patch, applied to the checkout and not committed to the submodule.
 
 ## Build flags
 
@@ -43,6 +44,8 @@ Run them with a Python that has SCons. Paths below are relative to the repositor
    `bin/`. `editor` builds the editor, then the .NET glue, assemblies and NuGet packages
    (`bin/nupkgs`); close the editor first. `all` does both. `--dry-run` prints the commands.
    `--deps` names the folder that holds the packs (`.../Godot/build_deps`).
+   Before it builds, it applies the patches in `misc/paleblue/patches` to the module each is named for
+   (once; a module that has other changes is refused, so move them aside first).
    The engine build needs Python's `zstandard` module. If the Python running the script lacks it,
    SCons runs under Miniconda's Python (set `PALEBLUE_CONDA_PYTHON` if it is not found).
 3. `python -m unittest discover -s misc/paleblue -p "test_*.py"` tests the scripts. It needs Python

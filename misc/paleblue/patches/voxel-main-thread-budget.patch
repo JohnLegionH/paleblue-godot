@@ -1,0 +1,421 @@
+diff --git a/engine/voxel_engine.cpp b/engine/voxel_engine.cpp
+index 23353a11..d989456b 100644
+--- a/engine/voxel_engine.cpp
++++ b/engine/voxel_engine.cpp
+@@ -6,10 +6,12 @@
+ #include "../streams/load_block_data_task.h"
+ #include "../streams/save_block_data_task.h"
+ #include "../util/godot/classes/display_server.h"
++#include "../util/godot/classes/engine.h"
+ #include "../util/godot/classes/os.h"
+ #include "../util/godot/classes/project_settings.h"
+ #include "../util/godot/classes/rd_sampler_state.h"
+ #include "../util/godot/classes/rendering_server.h"
++#include "../util/godot/classes/time.h"
+ #include "../util/io/log.h"
+ #include "../util/macros.h"
+ #include "../util/math/conv.h"
+@@ -335,6 +337,43 @@ uint32_t VoxelEngine::get_pending_gpu_tasks_count() const {
+ }
+ #endif
+ 
++void VoxelEngine::finish_main_thread_frame() {
++	MainThreadFrame &f = _main_thread_now;
++	uint32_t total = 0;
++	for (unsigned int i = 0; i < STEP_BUDGETED_COUNT; ++i) {
++		total += f.usec[i];
++	}
++	f.total = total;
++	f.pending = _time_spread_task_runner.get_pending_count() + _progressive_task_runner.get_pending_count();
++	if (_worst_count < WORST_FRAME_COUNT) {
++		_worst_frames[_worst_count++] = f;
++	} else {
++		unsigned int least = 0;
++		for (unsigned int i = 1; i < WORST_FRAME_COUNT; ++i) {
++			if (_worst_frames[i].total < _worst_frames[least].total) {
++				least = i;
++			}
++		}
++		if (total > _worst_frames[least].total) {
++			_worst_frames[least] = f;
++		}
++	}
++	f = MainThreadFrame();
++}
++
++uint32_t VoxelEngine::remaining_main_thread_budget_usec() {
++	const uint64_t frame = Engine::get_singleton()->get_process_frames();
++	if (frame != _budget_frame) {
++		_budget_frame = frame;
++		finish_main_thread_frame();
++	}
++	uint64_t used = 0;
++	for (unsigned int i = 0; i < STEP_BUDGETED_COUNT; ++i) {
++		used += _main_thread_now.usec[i];
++	}
++	return used >= _main_thread_time_budget_usec ? 0 : uint32_t(_main_thread_time_budget_usec - used);
++}
++
+ void VoxelEngine::process() {
+ 	ZN_PROFILE_SCOPE();
+ 	ZN_PROFILE_PLOT("Static memory usage", int64_t(OS::get_singleton()->get_static_memory_usage()));
+@@ -347,17 +386,27 @@ void VoxelEngine::process() {
+ 			int64_t(StdDefaultAllocatorCounters::g_allocated - StdDefaultAllocatorCounters::g_deallocated)
+ 	);
+ 
++	const Time &clock = *Time::get_singleton();
++	remaining_main_thread_budget_usec(); // starts the account of this frame
++
+ 	// Receive generation and meshing results
+-	_general_thread_pool.dequeue_completed_tasks([](zylann::IThreadedTask *task) {
++	_general_thread_pool.dequeue_completed_tasks([this, &clock](zylann::IThreadedTask *task) {
++		const uint64_t before = clock.get_ticks_usec();
++		const bool is_mesh = strcmp(task->get_debug_name(), "MeshBlock") == 0;
+ 		task->apply_result();
+ 		ZN_DELETE(task);
++		add_main_thread_time(is_mesh ? STEP_APPLY_MESH : STEP_APPLY_OTHER, clock.get_ticks_usec() - before);
+ 	});
+ 
+ 	// Run this after dequeueing threaded tasks, because they can add some to this runner,
+ 	// which could in turn complete right away (we avoid 1-frame delays this way).
+-	_time_spread_task_runner.process(_main_thread_time_budget_usec);
++	uint64_t before = clock.get_ticks_usec();
++	_time_spread_task_runner.process(remaining_main_thread_budget_usec());
++	add_main_thread_time(STEP_TIME_SPREAD, clock.get_ticks_usec() - before);
+ 
++	before = clock.get_ticks_usec();
+ 	_progressive_task_runner.process();
++	add_main_thread_time(STEP_PROGRESSIVE, clock.get_ticks_usec() - before);
+ 
+ 	// Update viewer dependencies
+ 	sync_viewers_task_priority_data();
+diff --git a/engine/voxel_engine.h b/engine/voxel_engine.h
+index e21ef5e1..54c3bba8 100644
+--- a/engine/voxel_engine.h
++++ b/engine/voxel_engine.h
+@@ -274,6 +274,46 @@ public:
+ 
+ 	Stats get_stats() const;
+ 
++	// What the main thread spends in each step of a frame, for finding the frames that go over the budget.
++	enum MainThreadStep {
++		STEP_APPLY_MESH, // receiving finished meshing results
++		STEP_APPLY_OTHER, // receiving finished generation and other results
++		STEP_TIME_SPREAD, // the time-spread task queue
++		STEP_PROGRESSIVE, // the progressive task queue
++		STEP_COLLISIONS, // deferred collision shapes
++		STEP_TERRAIN_UPDATE, // the terrain's own update step
++		STEP_BUDGETED_COUNT,
++		// Parts of the time-spread step, counted inside it and not again in the frame's total
++		STEP_SPREAD_MESH = STEP_BUDGETED_COUNT, // applying a mesh result: block, mesh, collision shape
++		STEP_SPREAD_COLLISION, // the collision shape part of that
++		STEP_SPREAD_FREE, // freeing a block
++		STEP_COUNT
++	};
++
++	struct MainThreadFrame {
++		uint32_t usec[STEP_COUNT] = {};
++		uint32_t total = 0;
++		uint32_t pending = 0; // main-thread tasks waiting at the end of the frame
++	};
++
++	static constexpr unsigned int WORST_FRAME_COUNT = 8;
++
++	// What is left of the main-thread budget in this frame, in microseconds, after what the steps so far have used.
++	// Call it before a step that can be spread over frames. It also starts the account of a new frame.
++	uint32_t remaining_main_thread_budget_usec();
++
++	void add_main_thread_time(MainThreadStep step, uint64_t usec) {
++		_main_thread_now.usec[step] += uint32_t(usec);
++	}
++	// The slowest frames since the last reset.
++	const MainThreadFrame *get_worst_main_thread_frames(unsigned int &count) const {
++		count = _worst_count;
++		return _worst_frames;
++	}
++	void reset_worst_main_thread_frames() {
++		_worst_count = 0;
++	}
++
+ 	int get_thread_count() const;
+ 	void set_thread_count(uint32_t count);
+ 
+@@ -340,6 +380,11 @@ private:
+ 	// For tasks that can only run on the main thread and be spread out over frames
+ 	TimeSpreadTaskRunner _time_spread_task_runner;
+ 	unsigned int _main_thread_time_budget_usec = DEFAULT_MAIN_THREAD_BUDGET_USEC;
++	MainThreadFrame _main_thread_now;
++	MainThreadFrame _worst_frames[WORST_FRAME_COUNT];
++	unsigned int _worst_count = 0;
++	uint64_t _budget_frame = UINT64_MAX;
++	void finish_main_thread_frame();
+ 	ProgressiveTaskRunner _progressive_task_runner;
+ 
+ 	FileLocker _file_locker;
+diff --git a/engine/voxel_engine_gd.cpp b/engine/voxel_engine_gd.cpp
+index 52f50445..6882e50e 100644
+--- a/engine/voxel_engine_gd.cpp
++++ b/engine/voxel_engine_gd.cpp
+@@ -180,7 +180,33 @@ Dictionary to_dict(const zylann::voxel::VoxelEngine::Stats &stats) {
+ 
+ Dictionary VoxelEngine::get_stats() const {
+ 	ZN_PROFILE_SCOPE();
+-	return to_dict(zylann::voxel::VoxelEngine::get_singleton().get_stats());
++	using E = zylann::voxel::VoxelEngine;
++	Dictionary d = to_dict(E::get_singleton().get_stats());
++	// The slowest main-thread frames since the last reset, in microseconds by step.
++	unsigned int count = 0;
++	const E::MainThreadFrame *frames = E::get_singleton().get_worst_main_thread_frames(count);
++	Array worst;
++	for (unsigned int i = 0; i < count; ++i) {
++		Dictionary f;
++		f["apply_mesh"] = frames[i].usec[E::STEP_APPLY_MESH];
++		f["apply_other"] = frames[i].usec[E::STEP_APPLY_OTHER];
++		f["time_spread"] = frames[i].usec[E::STEP_TIME_SPREAD];
++		f["progressive"] = frames[i].usec[E::STEP_PROGRESSIVE];
++		f["collisions"] = frames[i].usec[E::STEP_COLLISIONS];
++		f["terrain_update"] = frames[i].usec[E::STEP_TERRAIN_UPDATE];
++		f["spread_mesh"] = frames[i].usec[E::STEP_SPREAD_MESH];
++		f["spread_collision"] = frames[i].usec[E::STEP_SPREAD_COLLISION];
++		f["spread_free"] = frames[i].usec[E::STEP_SPREAD_FREE];
++		f["total"] = frames[i].total;
++		f["pending"] = frames[i].pending;
++		worst.push_back(f);
++	}
++	d["main_thread_worst"] = worst;
++	return d;
++}
++
++void VoxelEngine::reset_main_thread_worst() {
++	zylann::voxel::VoxelEngine::get_singleton().reset_worst_main_thread_frames();
+ }
+ 
+ int VoxelEngine::get_thread_count() const {
+@@ -253,6 +279,7 @@ void VoxelEngine::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_version_status"), &VoxelEngine::get_version_status);
+ 	ClassDB::bind_method(D_METHOD("get_version_git_hash"), &VoxelEngine::get_version_git_hash);
+ 	ClassDB::bind_method(D_METHOD("get_stats"), &VoxelEngine::get_stats);
++	ClassDB::bind_method(D_METHOD("reset_main_thread_worst"), &VoxelEngine::reset_main_thread_worst);
+ 	ClassDB::bind_method(D_METHOD("get_thread_count"), &VoxelEngine::get_thread_count);
+ 	ClassDB::bind_method(D_METHOD("set_thread_count", "count"), &VoxelEngine::set_thread_count);
+ 
+diff --git a/engine/voxel_engine_gd.h b/engine/voxel_engine_gd.h
+index 62313d1d..547db231 100644
+--- a/engine/voxel_engine_gd.h
++++ b/engine/voxel_engine_gd.h
+@@ -36,6 +36,7 @@ public:
+ 	String get_version_git_hash() const;
+ 
+ 	Dictionary get_stats() const;
++	void reset_main_thread_worst();
+ 	void schedule_task(Ref<ZN_ThreadedTask> task);
+ 
+ 	int get_thread_count() const;
+diff --git a/terrain/variable_lod/voxel_lod_terrain.cpp b/terrain/variable_lod/voxel_lod_terrain.cpp
+index 421208d7..0a39f7fe 100644
+--- a/terrain/variable_lod/voxel_lod_terrain.cpp
++++ b/terrain/variable_lod/voxel_lod_terrain.cpp
+@@ -96,7 +96,26 @@ void copy_vlt_block_params(ShaderMaterial &src, ShaderMaterial &dst) {
+ 
+ } // namespace
+ 
++namespace {
++// What applying one mesh result has cost lately, so the time-spread queue can leave one that will not fit for the next
++// frame. It is a moving average over the results, which are all applied on the one main thread.
++uint32_t g_apply_mesh_cost_usec = 0;
++} // namespace
++
++uint32_t VoxelLodTerrain::ApplyMeshUpdateTask::get_estimated_cost_usec() const {
++	// A result for a block with a collision shape costs more than the average; the margin is a quarter more.
++	return g_apply_mesh_cost_usec + g_apply_mesh_cost_usec / 4;
++}
++
+ void VoxelLodTerrain::ApplyMeshUpdateTask::run(TimeSpreadTaskContext &ctx) {
++	const uint64_t started = Time::get_singleton()->get_ticks_usec();
++	run_apply(ctx);
++	const uint64_t cost = Time::get_singleton()->get_ticks_usec() - started;
++	g_apply_mesh_cost_usec = uint32_t((uint64_t(g_apply_mesh_cost_usec) * 7 + cost) / 8);
++	VoxelEngine::get_singleton().add_main_thread_time(VoxelEngine::STEP_SPREAD_MESH, cost);
++}
++
++void VoxelLodTerrain::ApplyMeshUpdateTask::run_apply(TimeSpreadTaskContext &ctx) {
+ 	if (!VoxelEngine::get_singleton().is_volume_valid(volume_id)) {
+ 		// The node can have been destroyed while this task was still pending
+ 		ZN_PRINT_VERBOSE("Cancelling ApplyMeshUpdateTask, volume_id is invalid");
+@@ -1231,7 +1250,13 @@ void VoxelLodTerrain::process(float delta) {
+ 	// process_block_loading_responses();
+ 
+ 	// TODO This could go into time spread tasks too
+-	process_deferred_collision_updates(VoxelEngine::get_singleton().get_main_thread_time_budget_usec());
++	{
++		const uint64_t t0 = Time::get_singleton()->get_ticks_usec();
++		process_deferred_collision_updates(VoxelEngine::get_singleton().remaining_main_thread_budget_usec());
++		VoxelEngine::get_singleton().add_main_thread_time(
++				VoxelEngine::STEP_COLLISIONS, Time::get_singleton()->get_ticks_usec() - t0
++		);
++	}
+ 
+ #ifdef TOOLS_ENABLED
+ 	if (debug_is_draw_enabled() && is_visible_in_tree()) {
+@@ -1241,6 +1266,7 @@ void VoxelLodTerrain::process(float delta) {
+ 
+ 	if (_update_data->task_is_complete) {
+ 		ZN_PROFILE_SCOPE();
++		const uint64_t update_started = Time::get_singleton()->get_ticks_usec();
+ 
+ 		apply_main_thread_update_tasks();
+ 
+@@ -1283,6 +1309,9 @@ void VoxelLodTerrain::process(float delta) {
+ 			ZN_DELETE(task);
+ 			apply_main_thread_update_tasks();
+ 		}
++		VoxelEngine::get_singleton().add_main_thread_time(
++				VoxelEngine::STEP_TERRAIN_UPDATE, Time::get_singleton()->get_ticks_usec() - update_started
++		);
+ 	}
+ 
+ 	// Do it after we change mesh block states so materials are updated
+@@ -2103,8 +2132,12 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
+ 		if (_collision_update_delay == 0 ||
+ 			static_cast<int>(now - block->last_collider_update_time) > _collision_update_delay) {
+ 			ZN_ASSERT(_mesher.is_valid());
++			const uint64_t collision_started = Time::get_singleton()->get_ticks_usec();
+ 			Ref<Shape3D> collision_shape = make_collision_shape_from_mesher_output(ob.surfaces, **_mesher);
+ 			set_block_collision_shape(*this, *block, collision_shape, now);
++			VoxelEngine::get_singleton().add_main_thread_time(
++					VoxelEngine::STEP_SPREAD_COLLISION, Time::get_singleton()->get_ticks_usec() - collision_started
++			);
+ 			block->set_collision_enabled(collision_active);
+ 
+ 		} else {
+@@ -2326,12 +2359,12 @@ void VoxelLodTerrain::apply_detail_texture_update_to_block(
+ 
+ #endif
+ 
+-void VoxelLodTerrain::process_deferred_collision_updates(uint32_t timeout_msec) {
++void VoxelLodTerrain::process_deferred_collision_updates(uint32_t timeout_usec) {
+ 	ZN_PROFILE_SCOPE();
+ 
+ 	const unsigned int lod_count = get_lod_count();
+ 	// TODO We may move this in a time spread task somehow, the timeout does not account for them so could take longer
+-	const uint64_t then = get_ticks_msec();
++	const uint64_t then = Time::get_singleton()->get_ticks_usec();
+ 
+ 	for (unsigned int lod_index = 0; lod_index < lod_count; ++lod_index) {
+ 		VoxelMeshMap<VoxelMeshBlockVLT> &mesh_map = _mesh_maps_per_lod[lod_index];
+@@ -2364,7 +2397,7 @@ void VoxelLodTerrain::process_deferred_collision_updates(uint32_t timeout_msec)
+ 			}
+ 
+ 			// We always process at least one, then we check the timeout
+-			if (get_ticks_msec() - then >= timeout_msec) {
++			if (Time::get_singleton()->get_ticks_usec() - then >= timeout_usec) {
+ 				return;
+ 			}
+ 		}
+diff --git a/terrain/variable_lod/voxel_lod_terrain.h b/terrain/variable_lod/voxel_lod_terrain.h
+index ebc868a6..6198522a 100644
+--- a/terrain/variable_lod/voxel_lod_terrain.h
++++ b/terrain/variable_lod/voxel_lod_terrain.h
+@@ -334,7 +334,7 @@ private:
+ 
+ 	void save_all_modified_blocks(bool with_copy, std::shared_ptr<AsyncDependencyTracker> tracker) override;
+ 
+-	void process_deferred_collision_updates(uint32_t timeout_msec);
++	void process_deferred_collision_updates(uint32_t timeout_usec);
+ 	void process_fading_blocks(float delta);
+ 
+ 	struct LocalCameraInfo {
+@@ -436,6 +436,8 @@ private:
+ 
+ 	struct ApplyMeshUpdateTask : public ITimeSpreadTask {
+ 		void run(TimeSpreadTaskContext &ctx) override;
++		uint32_t get_estimated_cost_usec() const override;
++		void run_apply(TimeSpreadTaskContext &ctx);
+ 
+ 		VolumeID volume_id;
+ 		VoxelLodTerrain *self = nullptr;
+diff --git a/terrain/voxel_mesh_map.h b/terrain/voxel_mesh_map.h
+index 06793d3d..3e966e72 100644
+--- a/terrain/voxel_mesh_map.h
++++ b/terrain/voxel_mesh_map.h
+@@ -2,6 +2,7 @@
+ #define VOXEL_MESH_MAP_H
+ 
+ #include "../engine/voxel_engine.h"
++#include "../util/godot/classes/time.h"
+ #include "../util/containers/std_unordered_map.h"
+ #include "../util/containers/std_vector.h"
+ #include "../util/macros.h"
+@@ -175,7 +176,11 @@ private:
+ 		// TODO Could it be enough to do both render and physic deallocation with the task in ~MeshBlock_T()?
+ 		struct FreeMeshBlockTask : public zylann::ITimeSpreadTask {
+ 			void run(TimeSpreadTaskContext &ctx) override {
++				const uint64_t started = Time::get_singleton()->get_ticks_usec();
+ 				ZN_DELETE(block);
++				VoxelEngine::get_singleton().add_main_thread_time(
++						VoxelEngine::STEP_SPREAD_FREE, Time::get_singleton()->get_ticks_usec() - started
++				);
+ 			}
+ 			MeshBlock_T *block = nullptr;
+ 		};
+diff --git a/util/tasks/time_spread_task_runner.cpp b/util/tasks/time_spread_task_runner.cpp
+index 52f25d6a..b8bac7fc 100644
+--- a/util/tasks/time_spread_task_runner.cpp
++++ b/util/tasks/time_spread_task_runner.cpp
+@@ -35,7 +35,9 @@ void TimeSpreadTaskRunner::process(uint64_t time_budget_usec) {
+ 
+ 	const uint64_t time_before = time.get_ticks_usec();
+ 
+-	// Do at least one task
++	// Do at least one task. After that, a task that is expected to end past the budget waits for the next call, so
++	// one call does not run a second long task on top of a first one.
++	bool ran_any = false;
+ 	do {
+ 		ITimeSpreadTask *task = nullptr;
+ 
+@@ -45,7 +47,12 @@ void TimeSpreadTaskRunner::process(uint64_t time_budget_usec) {
+ 			Queue &queue = _queues[queue_index];
+ 			MutexLock lock(queue.tasks_mutex);
+ 			if (queue.tasks.size() != 0) {
+-				task = queue.tasks.front();
++				ITimeSpreadTask *candidate = queue.tasks.front();
++				if (ran_any &&
++					(time.get_ticks_usec() - time_before) + candidate->get_estimated_cost_usec() > time_budget_usec) {
++					break;
++				}
++				task = candidate;
+ 				queue.tasks.pop();
+ 				break;
+ 			}
+@@ -54,6 +61,7 @@ void TimeSpreadTaskRunner::process(uint64_t time_budget_usec) {
+ 		if (task == nullptr) {
+ 			break;
+ 		}
++		ran_any = true;
+ 
+ 		TimeSpreadTaskContext ctx;
+ 		task->run(ctx);
+@@ -64,7 +72,6 @@ void TimeSpreadTaskRunner::process(uint64_t time_budget_usec) {
+ 			// TODO Call recycling function instead?
+ 			ZN_DELETE(task);
+ 		}
+-
+ 	} while (time.get_ticks_usec() - time_before < time_budget_usec);
+ 
+ 	// Push postponed task back into queues
+diff --git a/util/tasks/time_spread_task_runner.h b/util/tasks/time_spread_task_runner.h
+index 60b5b726..6624f20e 100644
+--- a/util/tasks/time_spread_task_runner.h
++++ b/util/tasks/time_spread_task_runner.h
+@@ -20,6 +20,11 @@ class ITimeSpreadTask {
+ public:
+ 	virtual ~ITimeSpreadTask() {}
+ 	virtual void run(TimeSpreadTaskContext &ctx) = 0;
++	// How long running this task is expected to take, in microseconds. The runner does not start a task, after the
++	// first one of a call, that would end past the budget. 0 if unknown or short.
++	virtual uint32_t get_estimated_cost_usec() const {
++		return 0;
++	}
+ };
+ 
+ // Runs tasks in the caller thread, within a time budget per call. Kind of like coroutines.

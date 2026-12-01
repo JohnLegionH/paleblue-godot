@@ -139,6 +139,47 @@ class BuildArguments(unittest.TestCase):
             build.scons_args("template", self.deps, 12)
 
 
+class ModulePatches(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.repo = Path(self.temp.name)
+        module = self.repo / "modules" / "voxel"
+        module.mkdir(parents=True)
+        (module / "a.txt").write_text("one\n")
+        for command in (["init", "-q"], ["add", "a.txt"], ["-c", "user.name=t", "-c", "user.email=t@example.org",
+                                                           "commit", "-q", "-m", "x"]):
+            subprocess.run(["git", "-C", str(module), *command], check=True, capture_output=True)
+        patches = self.repo / "misc" / "paleblue" / "patches"
+        patches.mkdir(parents=True)
+        (module / "a.txt").write_text("two\n")
+        diff = subprocess.run(["git", "-C", str(module), "diff"], check=True, capture_output=True, text=True).stdout
+        (patches / "voxel-change.patch").write_text(diff)
+        subprocess.run(["git", "-C", str(module), "checkout", "--", "a.txt"], check=True, capture_output=True)
+        self.file = module / "a.txt"
+
+    def test_a_patch_is_applied_once(self):
+        self.assertEqual(build.apply_module_patches(self.repo), ["voxel-change.patch"])
+        self.assertEqual(self.file.read_text(), "two\n")
+        self.assertEqual(build.apply_module_patches(self.repo), [])
+        self.assertEqual(self.file.read_text(), "two\n")
+
+    def test_a_dry_run_changes_nothing(self):
+        self.assertEqual(build.apply_module_patches(self.repo, dry_run=True), ["voxel-change.patch"])
+        self.assertEqual(self.file.read_text(), "one\n")
+
+    def test_a_module_with_other_changes_is_refused(self):
+        self.file.write_text("three\n")
+        with self.assertRaises(RuntimeError):
+            build.apply_module_patches(self.repo)
+        self.assertEqual(self.file.read_text(), "three\n")
+
+    def test_a_patch_for_a_missing_module_is_refused(self):
+        (self.repo / "misc" / "paleblue" / "patches" / "nomodule-x.patch").write_text("")
+        with self.assertRaises(RuntimeError):
+            build.apply_module_patches(self.repo)
+
+
 class SconsInterpreter(unittest.TestCase):
     def test_current_python_when_it_has_zstandard(self):
         command = build.scons_command("py", True, None, "sitedir")

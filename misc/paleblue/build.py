@@ -206,9 +206,37 @@ def run(targets, deps, jobs, dry_run=False):
         return 130
 
 
+def apply_module_patches(repo, dry_run=False):
+    """Apply the patches in misc/paleblue/patches to the module each names, once.
+
+    A patch file is named <module>-<what>.patch and applies inside modules/<module>. One that is already
+    applied is skipped; one that fits neither way is an error, so a build never runs on a half-patched module.
+    """
+    applied = []
+    for patch in sorted((Path(repo) / "misc" / "paleblue" / "patches").glob("*.patch")):
+        module = Path(repo) / "modules" / patch.name.split("-", 1)[0]
+        if not module.is_dir():
+            raise RuntimeError(f"{patch.name}: there is no module folder {module}")
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(module), "apply", *args, str(patch)],
+                                  capture_output=True, text=True)
+
+        if git("--check").returncode == 0:
+            if not dry_run and git().returncode != 0:
+                raise RuntimeError(f"{patch.name}: it could not be applied")
+            applied.append(patch.name)
+        elif git("--check", "--reverse").returncode != 0:
+            raise RuntimeError(f"{patch.name}: it fits {module.name} neither applied nor not, so the module has "
+                               "other changes; move them aside first")
+    return applied
+
+
 def _run(targets, deps, jobs, dry_run):
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", MSBUILDDISABLENODEREUSE="1", UseSharedCompilation="false")
     scons = this_scons_command()
+    for name in apply_module_patches(REPO, dry_run):
+        print(f"== patch {name}", flush=True)
     # All steps are worked out first, so a bad pack stops the build before anything runs.
     for name, command, limit in steps(targets, REPO, deps, jobs, scons, sys.executable):
         print(f"== {name}: {subprocess.list2cmdline(command)}", flush=True)

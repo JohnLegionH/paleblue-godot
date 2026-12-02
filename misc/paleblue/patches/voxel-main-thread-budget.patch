@@ -153,10 +153,18 @@ index e21ef5e1..54c3bba8 100644
  
  	FileLocker _file_locker;
 diff --git a/engine/voxel_engine_gd.cpp b/engine/voxel_engine_gd.cpp
-index 52f50445..6882e50e 100644
+index 52f50445..34356174 100644
 --- a/engine/voxel_engine_gd.cpp
 +++ b/engine/voxel_engine_gd.cpp
-@@ -180,7 +180,33 @@ Dictionary to_dict(const zylann::voxel::VoxelEngine::Stats &stats) {
+@@ -9,6 +9,7 @@
+ #include "../util/profiling.h"
+ #include "../util/tasks/godot/threaded_task_gd.h"
+ #include "voxel_engine.h"
++#include "servers/physics_3d/physics_server_3d_wrap_mt.h"
+ 
+ #ifdef VOXEL_TESTS
+ #include "../tests/tests.h"
+@@ -180,7 +181,37 @@ Dictionary to_dict(const zylann::voxel::VoxelEngine::Stats &stats) {
  
  Dictionary VoxelEngine::get_stats() const {
  	ZN_PROFILE_SCOPE();
@@ -183,15 +191,19 @@ index 52f50445..6882e50e 100644
 +		worst.push_back(f);
 +	}
 +	d["main_thread_worst"] = worst;
++	// What the physics thread has been busy with since the last reset (zero if physics shares the main thread).
++	d["physics_thread_longest_usec"] = PhysicsServer3DWrapMT::get_longest_busy_usec();
++	d["physics_thread_total_usec"] = PhysicsServer3DWrapMT::get_total_busy_usec();
 +	return d;
 +}
 +
 +void VoxelEngine::reset_main_thread_worst() {
 +	zylann::voxel::VoxelEngine::get_singleton().reset_worst_main_thread_frames();
++	PhysicsServer3DWrapMT::reset_busy_usec();
  }
  
  int VoxelEngine::get_thread_count() const {
-@@ -253,6 +279,7 @@ void VoxelEngine::_bind_methods() {
+@@ -253,6 +284,7 @@ void VoxelEngine::_bind_methods() {
  	ClassDB::bind_method(D_METHOD("get_version_status"), &VoxelEngine::get_version_status);
  	ClassDB::bind_method(D_METHOD("get_version_git_hash"), &VoxelEngine::get_version_git_hash);
  	ClassDB::bind_method(D_METHOD("get_stats"), &VoxelEngine::get_stats);
@@ -212,7 +224,7 @@ index 62313d1d..547db231 100644
  
  	int get_thread_count() const;
 diff --git a/terrain/variable_lod/voxel_lod_terrain.cpp b/terrain/variable_lod/voxel_lod_terrain.cpp
-index 421208d7..9c443b0b 100644
+index 421208d7..b8a42c66 100644
 --- a/terrain/variable_lod/voxel_lod_terrain.cpp
 +++ b/terrain/variable_lod/voxel_lod_terrain.cpp
 @@ -96,7 +96,35 @@ void copy_vlt_block_params(ShaderMaterial &src, ShaderMaterial &dst) {
@@ -258,7 +270,7 @@ index 421208d7..9c443b0b 100644
 -	process_deferred_collision_updates(VoxelEngine::get_singleton().get_main_thread_time_budget_usec());
 +	{
 +		const uint64_t t0 = Time::get_singleton()->get_ticks_usec();
-+		process_deferred_collision_updates(VoxelEngine::get_singleton().remaining_main_thread_budget_usec());
++		process_deferred_collision_updates(VoxelEngine::get_singleton().get_main_thread_time_budget_usec());
 +		VoxelEngine::get_singleton().add_main_thread_time(
 +				VoxelEngine::STEP_COLLISIONS, Time::get_singleton()->get_ticks_usec() - t0
 +		);

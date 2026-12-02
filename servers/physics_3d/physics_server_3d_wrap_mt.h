@@ -32,6 +32,7 @@
 
 #include "core/object/worker_thread_pool.h"
 #include "core/os/thread.h"
+#include "core/templates/safe_refcount.h"
 #include "core/templates/command_queue_mt.h"
 #include "servers/physics_3d/physics_server_3d.h"
 
@@ -78,6 +79,11 @@ class PhysicsServer3DWrapMT : public PhysicsServer3D {
 	void _thread_step(real_t p_delta);
 	void _thread_loop();
 	void _thread_sync();
+
+	// How long the physics thread has spent on its queued work (building shapes, stepping), counted by drains of the
+	// queue that took over 20 microseconds. Read by whoever needs to know what a frame waits for at sync().
+	static inline SafeNumeric<uint64_t> busy_longest_usec;
+	static inline SafeNumeric<uint64_t> busy_total_usec;
 
 public:
 	//FUNC1RID(shape,PS3DE::ShapeType); todo fix
@@ -401,6 +407,14 @@ public:
 
 	virtual void init() override;
 	virtual void step(real_t p_step) override;
+	// The longest single drain of the queue and the sum of all of them, in microseconds, since reset_busy_usec().
+	static uint64_t get_longest_busy_usec() { return busy_longest_usec.get(); }
+	static uint64_t get_total_busy_usec() { return busy_total_usec.get(); }
+	static void reset_busy_usec() {
+		busy_longest_usec.set(0);
+		busy_total_usec.set(0);
+	}
+
 	virtual void sync() override;
 	virtual void end_sync() override;
 	virtual void flush_queries() override;

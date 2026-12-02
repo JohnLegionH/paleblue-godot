@@ -31,6 +31,7 @@
 #include "physics_server_3d_wrap_mt.h"
 
 #include "core/object/callable_mp.h"
+#include "core/os/os.h"
 
 void PhysicsServer3DWrapMT::_assign_mt_ids(WorkerThreadPool::TaskID p_pump_task_id) {
 	server_thread = Thread::get_caller_id();
@@ -46,7 +47,13 @@ void PhysicsServer3DWrapMT::_thread_loop() {
 		WorkerThreadPool::get_singleton()->yield();
 
 		if (!doing_sync.is_set()) {
+			const uint64_t started = OS::get_singleton()->get_ticks_usec();
 			command_queue.flush_all();
+			const uint64_t took = OS::get_singleton()->get_ticks_usec() - started;
+			if (took > 20) {
+				busy_total_usec.add(took);
+				busy_longest_usec.exchange_if_greater(took);
+			}
 		}
 	}
 }

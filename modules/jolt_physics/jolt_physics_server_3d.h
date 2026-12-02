@@ -148,6 +148,8 @@ public:
 
 	virtual real_t shape_get_custom_solver_bias(RID p_shape) const override;
 
+	virtual void shape_set_data_prepared(RID p_shape, const Variant &p_data) override;
+
 	virtual RID space_create() override;
 
 	virtual void space_set_active(RID p_space, bool p_active) override;

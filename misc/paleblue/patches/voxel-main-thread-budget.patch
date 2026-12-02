@@ -90,10 +90,30 @@ index 23353a11..d989456b 100644
  	// Update viewer dependencies
  	sync_viewers_task_priority_data();
 diff --git a/engine/voxel_engine.h b/engine/voxel_engine.h
-index e21ef5e1..54c3bba8 100644
+index e21ef5e1..7ce186fb 100644
 --- a/engine/voxel_engine.h
 +++ b/engine/voxel_engine.h
-@@ -274,6 +274,46 @@ public:
+@@ -5,6 +5,7 @@
+ #include "../util/containers/slot_map.h"
+ #include "../util/containers/std_vector.h"
+ #include "../util/godot/classes/rendering_device.h"
++#include "../util/godot/classes/shape_3d.h"
+ #include "../util/io/file_locker.h"
+ #include "../util/memory/memory.h"
+ #include "../util/string/std_string.h"
+@@ -52,6 +53,11 @@ public:
+ 		// mesh data will be in `surfaces` and has to be built on the main thread.
+ 		Ref<Mesh> mesh;
+ 		Ref<Mesh> shadow_occluder_mesh;
++		// The block's collision shape, built (and handed to the physics server) by the meshing task when it was asked
++		// to. Null if the block has no collision geometry. If `collision_shape_built` is false, the task did not build
++		// one and the receiver builds it from `surfaces`.
++		Ref<Shape3D> collision_shape;
++		bool collision_shape_built = false;
+ 		// Remaps Mesh surface indices to Mesher material indices. Only used if `has_mesh_resource` is true.
+ 		// TODO Optimize: candidate for small vector optimization. A big majority of meshes will have a handful of
+ 		// surfaces, which would fit here without allocating.
+@@ -274,6 +280,66 @@ public:
  
  	Stats get_stats() const;
  
@@ -137,23 +157,44 @@ index e21ef5e1..54c3bba8 100644
 +		_worst_count = 0;
 +	}
 +
++	// Collision shapes put on blocks since the last reset: how many arrived built by a worker, how many the main
++	// thread had to build, and the longest time one took to attach on the main thread (microseconds).
++	struct CollisionShapeStats {
++		uint32_t prepared = 0;
++		uint32_t unprepared = 0;
++		uint32_t attach_longest_usec = 0;
++	};
++	void note_collision_shape_attached(bool prepared, uint64_t attach_usec) {
++		(prepared ? _collision_stats.prepared : _collision_stats.unprepared) += 1;
++		if (attach_usec > _collision_stats.attach_longest_usec) {
++			_collision_stats.attach_longest_usec = uint32_t(attach_usec);
++		}
++	}
++	const CollisionShapeStats &get_collision_shape_stats() const {
++		return _collision_stats;
++	}
++	void reset_collision_shape_stats() {
++		_collision_stats = CollisionShapeStats();
++	}
++
  	int get_thread_count() const;
  	void set_thread_count(uint32_t count);
  
-@@ -340,6 +380,11 @@ private:
+@@ -340,6 +406,12 @@ private:
  	// For tasks that can only run on the main thread and be spread out over frames
  	TimeSpreadTaskRunner _time_spread_task_runner;
  	unsigned int _main_thread_time_budget_usec = DEFAULT_MAIN_THREAD_BUDGET_USEC;
 +	MainThreadFrame _main_thread_now;
 +	MainThreadFrame _worst_frames[WORST_FRAME_COUNT];
 +	unsigned int _worst_count = 0;
++	CollisionShapeStats _collision_stats;
 +	uint64_t _budget_frame = UINT64_MAX;
 +	void finish_main_thread_frame();
  	ProgressiveTaskRunner _progressive_task_runner;
  
  	FileLocker _file_locker;
 diff --git a/engine/voxel_engine_gd.cpp b/engine/voxel_engine_gd.cpp
-index 52f50445..34356174 100644
+index 52f50445..925bf11c 100644
 --- a/engine/voxel_engine_gd.cpp
 +++ b/engine/voxel_engine_gd.cpp
 @@ -9,6 +9,7 @@
@@ -164,7 +205,7 @@ index 52f50445..34356174 100644
  
  #ifdef VOXEL_TESTS
  #include "../tests/tests.h"
-@@ -180,7 +181,37 @@ Dictionary to_dict(const zylann::voxel::VoxelEngine::Stats &stats) {
+@@ -180,7 +181,44 @@ Dictionary to_dict(const zylann::voxel::VoxelEngine::Stats &stats) {
  
  Dictionary VoxelEngine::get_stats() const {
  	ZN_PROFILE_SCOPE();
@@ -192,6 +233,12 @@ index 52f50445..34356174 100644
 +	}
 +	d["main_thread_worst"] = worst;
 +	// What the physics thread has been busy with since the last reset (zero if physics shares the main thread).
++	// Collision shapes put on terrain blocks: built by a worker, built by the main thread, and the longest attach.
++	const zylann::voxel::VoxelEngine::CollisionShapeStats &shapes =
++			zylann::voxel::VoxelEngine::get_singleton().get_collision_shape_stats();
++	d["collision_shapes_prepared"] = shapes.prepared;
++	d["collision_shapes_unprepared"] = shapes.unprepared;
++	d["collision_attach_longest_usec"] = shapes.attach_longest_usec;
 +	d["physics_thread_longest_usec"] = PhysicsServer3DWrapMT::get_longest_busy_usec();
 +	d["physics_thread_total_usec"] = PhysicsServer3DWrapMT::get_total_busy_usec();
 +	return d;
@@ -199,11 +246,12 @@ index 52f50445..34356174 100644
 +
 +void VoxelEngine::reset_main_thread_worst() {
 +	zylann::voxel::VoxelEngine::get_singleton().reset_worst_main_thread_frames();
++	zylann::voxel::VoxelEngine::get_singleton().reset_collision_shape_stats();
 +	PhysicsServer3DWrapMT::reset_busy_usec();
  }
  
  int VoxelEngine::get_thread_count() const {
-@@ -253,6 +284,7 @@ void VoxelEngine::_bind_methods() {
+@@ -253,6 +291,7 @@ void VoxelEngine::_bind_methods() {
  	ClassDB::bind_method(D_METHOD("get_version_status"), &VoxelEngine::get_version_status);
  	ClassDB::bind_method(D_METHOD("get_version_git_hash"), &VoxelEngine::get_version_git_hash);
  	ClassDB::bind_method(D_METHOD("get_stats"), &VoxelEngine::get_stats);
@@ -223,11 +271,100 @@ index 62313d1d..547db231 100644
  	void schedule_task(Ref<ZN_ThreadedTask> task);
  
  	int get_thread_count() const;
+diff --git a/meshers/mesh_block_task.cpp b/meshers/mesh_block_task.cpp
+index 468c85ae..01c2bda1 100644
+--- a/meshers/mesh_block_task.cpp
++++ b/meshers/mesh_block_task.cpp
+@@ -2,6 +2,7 @@
+ #include "../storage/voxel_data.h"
+ #include "../terrain/voxel_mesh_block.h"
+ #include "../util/dstack.h"
++#include "../util/godot/classes/concave_polygon_shape_3d.h"
+ #include "../util/godot/classes/mesh.h"
+ #include "../util/io/log.h"
+ #include "../util/math/conv.h"
+@@ -517,6 +518,12 @@ void MeshBlockTask::build_mesh() {
+ 	};
+ 	mesher->build(_surfaces_output, input);
+ 
++	if (collision_shape_wanted) {
++		ZN_PROFILE_SCOPE_NAMED("Collision shape");
++		_collision_shape = make_collision_shape_from_mesher_output(_surfaces_output, **mesher, true);
++		_collision_shape_built = true;
++	}
++
+ #ifdef VOXEL_ENABLE_SMOOTH_MESHING
+ 	const bool mesh_is_empty = VoxelMesher::is_mesh_empty(_surfaces_output.surfaces);
+ 
+@@ -642,6 +649,8 @@ void MeshBlockTask::apply_result() {
+ 			o.surfaces = std::move(_surfaces_output);
+ 			o.mesh = _mesh;
+ 			o.shadow_occluder_mesh = _shadow_occluder_mesh;
++			o.collision_shape = _collision_shape;
++			o.collision_shape_built = _collision_shape_built;
+ 			o.mesh_material_indices = std::move(_mesh_material_indices);
+ 			o.has_mesh_resource = _has_mesh_resource;
+ 			o.visual_was_required = require_visual;
+diff --git a/meshers/mesh_block_task.h b/meshers/mesh_block_task.h
+index f478a4de..38e8aeee 100644
+--- a/meshers/mesh_block_task.h
++++ b/meshers/mesh_block_task.h
+@@ -8,6 +8,7 @@
+ #include "../storage/voxel_buffer.h"
+ #include "../util/containers/std_vector.h"
+ #include "../util/godot/classes/array_mesh.h"
++#include "../util/godot/classes/shape_3d.h"
+ #include "../util/tasks/cancellation_token.h"
+ #include "../util/tasks/threaded_task.h"
+ 
+@@ -62,6 +63,9 @@ public:
+ 	bool require_visual = true;
+ 	// If true, a collision mesh is required if possible
+ 	bool collision_hint = false;
++	// If true, the collision shape is built here, in the worker, and handed to the physics server built, so that the
++	// main thread only has to attach it. The receiver builds it itself if this is false.
++	bool collision_shape_wanted = false;
+ 	// If true, the mesh will be used in a context with LOD, which might require a few extra things in the way it is
+ 	// built
+ 	bool lod_hint = false;
+@@ -97,6 +101,8 @@ private:
+ 	VoxelMesher::Output _surfaces_output;
+ 	Ref<Mesh> _mesh;
+ 	Ref<Mesh> _shadow_occluder_mesh;
++	Ref<Shape3D> _collision_shape;
++	bool _collision_shape_built = false;
+ 	StdVector<uint16_t> _mesh_material_indices; // Indexed by mesh surface
+ #ifdef VOXEL_ENABLE_SMOOTH_MESHING
+ 	std::shared_ptr<DetailTextureOutput> _detail_textures;
+diff --git a/terrain/fixed_lod/voxel_terrain.cpp b/terrain/fixed_lod/voxel_terrain.cpp
+index fee651a0..331571be 100644
+--- a/terrain/fixed_lod/voxel_terrain.cpp
++++ b/terrain/fixed_lod/voxel_terrain.cpp
+@@ -1914,6 +1914,7 @@ void VoxelTerrain::process_meshing() {
+ 		task->meshing_dependency = _meshing_dependency;
+ 		task->require_visual = mesh_block->mesh_viewers.get() > 0;
+ 		task->collision_hint = _generate_collisions && mesh_block->collision_viewers.get() > 0;
++		task->collision_shape_wanted = task->collision_hint;
+ 		task->data = _data;
+ 
+ 		// This iteration order is specifically chosen to match VoxelEngine and threaded access
+@@ -2066,7 +2067,10 @@ void VoxelTerrain::apply_mesh_update(const VoxelEngine::BlockMeshOutput &ob) {
+ 
+ 	const bool gen_collisions = _generate_collisions && block->collision_viewers.get() > 0;
+ 	if (gen_collisions) {
+-		Ref<Shape3D> collision_shape = make_collision_shape_from_mesher_output(ob.surfaces, **_mesher);
++		Ref<Shape3D> collision_shape = ob.collision_shape;
++		if (!ob.collision_shape_built) {
++			collision_shape = make_collision_shape_from_mesher_output(ob.surfaces, **_mesher);
++		}
+ 
+ 		bool debug_collisions = false;
+ 		if (is_inside_tree()) {
 diff --git a/terrain/variable_lod/voxel_lod_terrain.cpp b/terrain/variable_lod/voxel_lod_terrain.cpp
-index 421208d7..b8a42c66 100644
+index 421208d7..60c91f2b 100644
 --- a/terrain/variable_lod/voxel_lod_terrain.cpp
 +++ b/terrain/variable_lod/voxel_lod_terrain.cpp
-@@ -96,7 +96,35 @@ void copy_vlt_block_params(ShaderMaterial &src, ShaderMaterial &dst) {
+@@ -96,7 +96,26 @@ void copy_vlt_block_params(ShaderMaterial &src, ShaderMaterial &dst) {
  
  } // namespace
  
@@ -235,27 +372,18 @@ index 421208d7..b8a42c66 100644
 +// What applying one mesh result has cost lately, so the time-spread queue can leave one that will not fit for the next
 +// frame. It is a moving average over the results, which are all applied on the one main thread.
 +uint32_t g_apply_mesh_cost_usec = 0;
-+uint32_t g_apply_collision_cost_usec = 0;
-+// Set by the result being applied when it builds a collision shape.
-+bool g_apply_built_collision = false;
 +} // namespace
 +
 +uint32_t VoxelLodTerrain::ApplyMeshUpdateTask::get_estimated_cost_usec() const {
-+	// A result that builds a collision shape costs far more than one that does not, so each has its own average. The
-+	// margin is a quarter more.
-+	const bool has_collision = self->get_generate_collisions() && data.surfaces.surfaces.size() > 0 &&
-+			(self->_collision_lod_count == 0 || data.lod < self->_collision_lod_count);
-+	const uint32_t cost = has_collision ? g_apply_collision_cost_usec : g_apply_mesh_cost_usec;
-+	return cost + cost / 4;
++	// The margin is a quarter more.
++	return g_apply_mesh_cost_usec + g_apply_mesh_cost_usec / 4;
 +}
 +
  void VoxelLodTerrain::ApplyMeshUpdateTask::run(TimeSpreadTaskContext &ctx) {
 +	const uint64_t started = Time::get_singleton()->get_ticks_usec();
-+	g_apply_built_collision = false;
 +	run_apply(ctx);
 +	const uint64_t cost = Time::get_singleton()->get_ticks_usec() - started;
-+	uint32_t &average = g_apply_built_collision ? g_apply_collision_cost_usec : g_apply_mesh_cost_usec;
-+	average = uint32_t((uint64_t(average) * 7 + cost) / 8);
++	g_apply_mesh_cost_usec = uint32_t((uint64_t(g_apply_mesh_cost_usec) * 7 + cost) / 8);
 +	VoxelEngine::get_singleton().add_main_thread_time(VoxelEngine::STEP_SPREAD_MESH, cost);
 +}
 +
@@ -263,7 +391,15 @@ index 421208d7..b8a42c66 100644
  	if (!VoxelEngine::get_singleton().is_volume_valid(volume_id)) {
  		// The node can have been destroyed while this task was still pending
  		ZN_PRINT_VERBOSE("Cancelling ApplyMeshUpdateTask, volume_id is invalid");
-@@ -1231,7 +1259,13 @@ void VoxelLodTerrain::process(float delta) {
+@@ -957,6 +976,7 @@ bool VoxelLodTerrain::get_generate_collisions() const {
+ void VoxelLodTerrain::set_collision_lod_count(int lod_count) {
+ 	ERR_FAIL_COND(lod_count < 0);
+ 	_collision_lod_count = static_cast<unsigned int>(math::min(lod_count, get_lod_count()));
++	_update_data->settings.collision_lod_count = _collision_lod_count;
+ }
+ 
+ int VoxelLodTerrain::get_collision_lod_count() const {
+@@ -1231,7 +1251,13 @@ void VoxelLodTerrain::process(float delta) {
  	// process_block_loading_responses();
  
  	// TODO This could go into time spread tasks too
@@ -278,7 +414,7 @@ index 421208d7..b8a42c66 100644
  
  #ifdef TOOLS_ENABLED
  	if (debug_is_draw_enabled() && is_visible_in_tree()) {
-@@ -1241,6 +1275,7 @@ void VoxelLodTerrain::process(float delta) {
+@@ -1241,6 +1267,7 @@ void VoxelLodTerrain::process(float delta) {
  
  	if (_update_data->task_is_complete) {
  		ZN_PROFILE_SCOPE();
@@ -286,7 +422,7 @@ index 421208d7..b8a42c66 100644
  
  		apply_main_thread_update_tasks();
  
-@@ -1283,6 +1318,9 @@ void VoxelLodTerrain::process(float delta) {
+@@ -1283,6 +1310,9 @@ void VoxelLodTerrain::process(float delta) {
  			ZN_DELETE(task);
  			apply_main_thread_update_tasks();
  		}
@@ -296,65 +432,78 @@ index 421208d7..b8a42c66 100644
  	}
  
  	// Do it after we change mesh block states so materials are updated
-@@ -2103,8 +2141,13 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
+@@ -1801,6 +1831,8 @@ inline void set_block_collision_shape(
+ 	block.set_collision_mask(terrain.get_collision_mask());
+ 	block.last_collider_update_time = now;
+ 	block.deferred_collider_data.reset();
++	block.deferred_collision_shape.unref();
++	block.deferred_collision_shape_built = false;
+ }
+ 
+ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
+@@ -2103,8 +2135,17 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
  		if (_collision_update_delay == 0 ||
  			static_cast<int>(now - block->last_collider_update_time) > _collision_update_delay) {
  			ZN_ASSERT(_mesher.is_valid());
-+			g_apply_built_collision = true;
+-			Ref<Shape3D> collision_shape = make_collision_shape_from_mesher_output(ob.surfaces, **_mesher);
++			// The meshing task builds the shape in its worker and gives it to the physics server built; if it did
++			// not, it is built here.
 +			const uint64_t collision_started = Time::get_singleton()->get_ticks_usec();
- 			Ref<Shape3D> collision_shape = make_collision_shape_from_mesher_output(ob.surfaces, **_mesher);
++			Ref<Shape3D> collision_shape = ob.collision_shape;
++			if (!ob.collision_shape_built) {
++				collision_shape = make_collision_shape_from_mesher_output(ob.surfaces, **_mesher);
++			}
  			set_block_collision_shape(*this, *block, collision_shape, now);
-+			VoxelEngine::get_singleton().add_main_thread_time(
-+					VoxelEngine::STEP_SPREAD_COLLISION, Time::get_singleton()->get_ticks_usec() - collision_started
-+			);
++			const uint64_t collision_usec = Time::get_singleton()->get_ticks_usec() - collision_started;
++			VoxelEngine::get_singleton().add_main_thread_time(VoxelEngine::STEP_SPREAD_COLLISION, collision_usec);
++			VoxelEngine::get_singleton().note_collision_shape_attached(ob.collision_shape_built, collision_usec);
  			block->set_collision_enabled(collision_active);
  
  		} else {
-@@ -2326,12 +2369,12 @@ void VoxelLodTerrain::apply_detail_texture_update_to_block(
+@@ -2112,7 +2153,16 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
+ 				_deferred_collision_updates_per_lod[ob.lod].push_back(ob.position);
+ 				block->deferred_collider_data = make_unique_instance<VoxelMesher::Output>();
+ 			}
+-			*block->deferred_collider_data = std::move(ob.surfaces);
++			if (ob.collision_shape_built) {
++				// Already built: keep the shape and not the mesh it was made from.
++				block->deferred_collision_shape = ob.collision_shape;
++				block->deferred_collision_shape_built = true;
++				*block->deferred_collider_data = VoxelMesher::Output();
++			} else {
++				block->deferred_collision_shape.unref();
++				block->deferred_collision_shape_built = false;
++				*block->deferred_collider_data = std::move(ob.surfaces);
++			}
+ 		}
+ 	}
  
- #endif
+@@ -2351,13 +2401,20 @@ void VoxelLodTerrain::process_deferred_collision_updates(uint32_t timeout_msec)
+ 			const uint64_t now = get_ticks_msec();
  
--void VoxelLodTerrain::process_deferred_collision_updates(uint32_t timeout_msec) {
-+void VoxelLodTerrain::process_deferred_collision_updates(uint32_t timeout_usec) {
- 	ZN_PROFILE_SCOPE();
+ 			if (static_cast<int>(now - block->last_collider_update_time) > _collision_update_delay) {
++				const uint64_t attach_started = Time::get_singleton()->get_ticks_usec();
++				const bool prepared = block->deferred_collision_shape_built;
+ 				Ref<Shape3D> collision_shape;
+-				if (_mesher.is_valid()) {
++				if (prepared) {
++					collision_shape = block->deferred_collision_shape;
++				} else if (_mesher.is_valid()) {
+ 					collision_shape =
+ 							make_collision_shape_from_mesher_output(*block->deferred_collider_data, **_mesher);
+ 				}
  
- 	const unsigned int lod_count = get_lod_count();
- 	// TODO We may move this in a time spread task somehow, the timeout does not account for them so could take longer
--	const uint64_t then = get_ticks_msec();
-+	const uint64_t then = Time::get_singleton()->get_ticks_usec();
- 
- 	for (unsigned int lod_index = 0; lod_index < lod_count; ++lod_index) {
- 		VoxelMeshMap<VoxelMeshBlockVLT> &mesh_map = _mesh_maps_per_lod[lod_index];
-@@ -2361,11 +2404,12 @@ void VoxelLodTerrain::process_deferred_collision_updates(uint32_t timeout_msec)
+ 				set_block_collision_shape(*this, *block, collision_shape, now);
++				VoxelEngine::get_singleton().note_collision_shape_attached(
++						prepared, Time::get_singleton()->get_ticks_usec() - attach_started
++				);
  
  				unordered_remove(deferred_collision_updates, i);
  				--i;
--			}
- 
--			// We always process at least one, then we check the timeout
--			if (get_ticks_msec() - then >= timeout_msec) {
--				return;
-+				// We always build at least one, then we check the timeout. Only a shape that was built counts against
-+				// it, so an entry that is not due yet does not hold back the ones behind it.
-+				if (Time::get_singleton()->get_ticks_usec() - then >= timeout_usec) {
-+					return;
-+				}
- 			}
- 		}
- 	}
 diff --git a/terrain/variable_lod/voxel_lod_terrain.h b/terrain/variable_lod/voxel_lod_terrain.h
-index ebc868a6..6198522a 100644
+index ebc868a6..b3b212da 100644
 --- a/terrain/variable_lod/voxel_lod_terrain.h
 +++ b/terrain/variable_lod/voxel_lod_terrain.h
-@@ -334,7 +334,7 @@ private:
- 
- 	void save_all_modified_blocks(bool with_copy, std::shared_ptr<AsyncDependencyTracker> tracker) override;
- 
--	void process_deferred_collision_updates(uint32_t timeout_msec);
-+	void process_deferred_collision_updates(uint32_t timeout_usec);
- 	void process_fading_blocks(float delta);
- 
- 	struct LocalCameraInfo {
 @@ -436,6 +436,8 @@ private:
  
  	struct ApplyMeshUpdateTask : public ITimeSpreadTask {
@@ -364,6 +513,133 @@ index ebc868a6..6198522a 100644
  
  		VolumeID volume_id;
  		VoxelLodTerrain *self = nullptr;
+diff --git a/terrain/variable_lod/voxel_lod_terrain_update_data.h b/terrain/variable_lod/voxel_lod_terrain_update_data.h
+index b8e58cfc..b9acaf17 100644
+--- a/terrain/variable_lod/voxel_lod_terrain_update_data.h
++++ b/terrain/variable_lod/voxel_lod_terrain_update_data.h
+@@ -76,6 +76,8 @@ struct VoxelLodTerrainUpdateData {
+ 		// If streaming is disabled, this option has no effect.
+ 		bool cache_generated_blocks = false;
+ 		bool collision_enabled = true;
++		// Only the first this many levels of detail have collision; 0 means all.
++		unsigned int collision_lod_count = 0;
+ 		bool detail_textures_use_gpu = false;
+ 		bool generator_use_gpu = false;
+ 		uint8_t detail_texture_generator_override_begin_lod_index = 0;
+diff --git a/terrain/variable_lod/voxel_lod_terrain_update_task.cpp b/terrain/variable_lod/voxel_lod_terrain_update_task.cpp
+index 371c6928..af82a81f 100644
+--- a/terrain/variable_lod/voxel_lod_terrain_update_task.cpp
++++ b/terrain/variable_lod/voxel_lod_terrain_update_task.cpp
+@@ -339,6 +339,8 @@ void send_mesh_requests(
+ 			task->data = data_ptr;
+ 			task->require_visual = mesh_to_update.require_visual;
+ 			task->collision_hint = settings.collision_enabled;
++			task->collision_shape_wanted = settings.collision_enabled && mesh_block.collision_viewers.get() > 0 &&
++					(settings.collision_lod_count == 0 || lod_index < settings.collision_lod_count);
+ #ifdef VOXEL_ENABLE_SMOOTH_MESHING
+ 			task->detail_texture_settings = settings.detail_texture_settings;
+ 			task->detail_texture_generator_override = settings.detail_texture_generator_override;
+diff --git a/terrain/variable_lod/voxel_mesh_block_vlt.h b/terrain/variable_lod/voxel_mesh_block_vlt.h
+index 980406cc..9a38d34d 100644
+--- a/terrain/variable_lod/voxel_mesh_block_vlt.h
++++ b/terrain/variable_lod/voxel_mesh_block_vlt.h
+@@ -2,6 +2,7 @@
+ #define VOXEL_MESH_BLOCK_VLT_H
+ 
+ #include "../../util/godot/classes/shader_material.h"
++#include "../../util/godot/classes/shape_3d.h"
+ #include "../../util/memory/memory.h"
+ #include "../../util/tasks/time_spread_task_runner.h"
+ #include "../voxel_mesh_block.h"
+@@ -38,6 +39,9 @@ public:
+ 
+ 	uint64_t last_collider_update_time = 0;
+ 	UniquePtr<VoxelMesher::Output> deferred_collider_data;
++	// When the meshing task already built the shape, it is kept here (and the data above is left empty).
++	Ref<Shape3D> deferred_collision_shape;
++	bool deferred_collision_shape_built = false;
+ 
+ 	int32_t col_vertex_end = -1;
+ 	int32_t col_index_end = -1;
+diff --git a/terrain/voxel_mesh_block.cpp b/terrain/voxel_mesh_block.cpp
+index d4e8adcf..49781746 100644
+--- a/terrain/voxel_mesh_block.cpp
++++ b/terrain/voxel_mesh_block.cpp
+@@ -3,6 +3,8 @@
+ #include "../util/godot/classes/collision_shape_3d.h"
+ #include "../util/godot/classes/concave_polygon_shape_3d.h"
+ #include "../util/godot/classes/node_3d.h"
++#include "../util/godot/classes/os.h"
++#include "../util/godot/classes/physics_server_3d.h"
+ #include "../util/macros.h"
+ #include "../util/profiling.h"
+ #include "free_mesh_task.h"
+@@ -217,7 +219,8 @@ bool VoxelMeshBlock::is_collision_enabled() const {
+ 
+ Ref<ConcavePolygonShape3D> make_collision_shape_from_mesher_output(
+ 		const VoxelMesher::Output &mesher_output,
+-		const VoxelMesher &mesher
++		const VoxelMesher &mesher,
++		bool prepare
+ ) {
+ 	using namespace zylann::godot;
+ 
+@@ -230,14 +233,17 @@ Ref<ConcavePolygonShape3D> make_collision_shape_from_mesher_output(
+ 				shape = create_concave_polygon_shape(
+ 						mesher_output.surfaces[0].arrays,
+ 						mesher_output.collision_surface.submesh_vertex_end,
+-						mesher_output.collision_surface.submesh_index_end
++						mesher_output.collision_surface.submesh_index_end,
++						prepare
+ 				);
+ 			}
+ 
+ 		} else {
+ 			// Use specialized collision mesh
+ 			shape = create_concave_polygon_shape(
+-					to_span(mesher_output.collision_surface.positions), to_span(mesher_output.collision_surface.indices)
++					to_span(mesher_output.collision_surface.positions),
++					to_span(mesher_output.collision_surface.indices),
++					prepare
+ 			);
+ 		}
+ 
+@@ -252,7 +258,7 @@ Ref<ConcavePolygonShape3D> make_collision_shape_from_mesher_output(
+ 				render_surfaces_s[i] = mesher_output.surfaces[i].arrays;
+ 			}
+ 			Span<const Array> render_surfaces(render_surfaces_s.data(), mesher_output.surfaces.size());
+-			shape = create_concave_polygon_shape(render_surfaces);
++			shape = create_concave_polygon_shape(render_surfaces, prepare);
+ 
+ 		} else {
+ 			// Use heap
+@@ -261,7 +267,7 @@ Ref<ConcavePolygonShape3D> make_collision_shape_from_mesher_output(
+ 			for (const VoxelMesher::Output::Surface &surface : mesher_output.surfaces) {
+ 				render_surfaces_h.push_back(surface.arrays);
+ 			}
+-			shape = create_concave_polygon_shape(to_span(render_surfaces_h));
++			shape = create_concave_polygon_shape(to_span(render_surfaces_h), prepare);
+ 		}
+ 	}
+ 
+diff --git a/terrain/voxel_mesh_block.h b/terrain/voxel_mesh_block.h
+index 6f64b824..e81ec895 100644
+--- a/terrain/voxel_mesh_block.h
++++ b/terrain/voxel_mesh_block.h
+@@ -100,9 +100,12 @@ protected:
+ 	bool _parent_visible = true;
+ };
+ 
++// If `prepare` is true, the physics server builds its own form of the shape too, in the calling thread (for use in
++// a worker, so that attaching the shape later is cheap).
+ Ref<ConcavePolygonShape3D> make_collision_shape_from_mesher_output(
+ 		const VoxelMesher::Output &mesher_output,
+-		const VoxelMesher &mesher
++		const VoxelMesher &mesher,
++		bool prepare = false
+ );
+ 
+ } // namespace zylann::voxel
 diff --git a/terrain/voxel_mesh_map.h b/terrain/voxel_mesh_map.h
 index 06793d3d..3e966e72 100644
 --- a/terrain/voxel_mesh_map.h
@@ -388,6 +664,123 @@ index 06793d3d..3e966e72 100644
  			}
  			MeshBlock_T *block = nullptr;
  		};
+diff --git a/util/godot/classes/concave_polygon_shape_3d.cpp b/util/godot/classes/concave_polygon_shape_3d.cpp
+index a4cf0ef5..351d384b 100644
+--- a/util/godot/classes/concave_polygon_shape_3d.cpp
++++ b/util/godot/classes/concave_polygon_shape_3d.cpp
+@@ -4,10 +4,31 @@
+ #include "../core/packed_arrays.h"
+ #include "collision_shape_3d.h"
+ #include "mesh.h"
++#include "physics_server_3d.h"
+ 
+ namespace zylann::godot {
+ 
+-Ref<ConcavePolygonShape3D> create_concave_polygon_shape(const Span<const Array> surfaces) {
++namespace {
++
++void set_shape_faces(ConcavePolygonShape3D &shape, const PackedVector3Array &face_points, bool prepare) {
++#if defined(ZN_GODOT)
++	if (prepare) {
++		// Straight to the server: set_faces() hands the data over in a call that waits for the main thread when it is
++		// made from another one. The same array is passed on below, which the server takes for the same data.
++		Dictionary data;
++		data["faces"] = face_points;
++		data["backface_collision"] = shape.is_backface_collision_enabled();
++		PhysicsServer3D::get_singleton()->shape_set_data_prepared(shape.get_rid(), data);
++	}
++#else
++	(void)prepare;
++#endif
++	shape.set_faces(face_points);
++}
++
++} // namespace
++
++Ref<ConcavePolygonShape3D> create_concave_polygon_shape(const Span<const Array> surfaces, bool prepare) {
+ 	// Faster version of Mesh::create_trimesh_shape(), because `create_trimesh_shape` creates a Trimesh internally along
+ 	// the way, which is super slow
+ 	// See https://github.com/Zylann/godot_voxel/issues/54
+@@ -76,7 +97,7 @@ Ref<ConcavePolygonShape3D> create_concave_polygon_shape(const Span<const Array>
+ 	{
+ 		ZN_PROFILE_SCOPE_NAMED("Godot shape");
+ 		shape.instantiate();
+-		shape->set_faces(face_points);
++		set_shape_faces(**shape, face_points, prepare);
+ 	}
+ 	return shape;
+ }
+@@ -121,7 +142,8 @@ PackedVector3Array deindex_mesh_to_packed_vector3_array(
+ 
+ Ref<ConcavePolygonShape3D> create_concave_polygon_shape(
+ 		const Span<const Vector3f> positions,
+-		const Span<const int> indices
++		const Span<const int> indices,
++		bool prepare
+ ) {
+ 	ZN_PROFILE_SCOPE();
+ 
+@@ -139,7 +161,7 @@ Ref<ConcavePolygonShape3D> create_concave_polygon_shape(
+ 	{
+ 		ZN_PROFILE_SCOPE_NAMED("Godot shape");
+ 		shape.instantiate();
+-		shape->set_faces(face_points);
++		set_shape_faces(**shape, face_points, prepare);
+ 	}
+ 	return shape;
+ }
+@@ -148,7 +170,8 @@ Ref<ConcavePolygonShape3D> create_concave_polygon_shape(
+ Ref<ConcavePolygonShape3D> create_concave_polygon_shape(
+ 		const Array &surface_arrays,
+ 		const unsigned int vertex_count,
+-		const unsigned int index_count
++		const unsigned int index_count,
++		bool prepare
+ ) {
+ 	ZN_PROFILE_SCOPE();
+ 
+@@ -182,7 +205,7 @@ Ref<ConcavePolygonShape3D> create_concave_polygon_shape(
+ 	{
+ 		ZN_PROFILE_SCOPE_NAMED("Godot shape");
+ 		shape.instantiate();
+-		shape->set_faces(face_points);
++		set_shape_faces(**shape, face_points, prepare);
+ 	}
+ 	return shape;
+ }
+diff --git a/util/godot/classes/concave_polygon_shape_3d.h b/util/godot/classes/concave_polygon_shape_3d.h
+index 8ac6b748..aaa32cf8 100644
+--- a/util/godot/classes/concave_polygon_shape_3d.h
++++ b/util/godot/classes/concave_polygon_shape_3d.h
+@@ -21,19 +21,25 @@ using namespace godot;
+ 
+ namespace zylann::godot {
+ 
++// If `prepare` is true, the physics server also builds its own form of the shape before this returns, on the calling
++// thread, so that attaching the shape to a body later is cheap (see PhysicsServer3D::shape_set_data_prepared). That
++// is for use in a worker thread. It has no effect when built as a GDExtension.
++
+ // Combines all mesh surface arrays into one collider.
+-Ref<ConcavePolygonShape3D> create_concave_polygon_shape(const Span<const Array> surfaces);
++Ref<ConcavePolygonShape3D> create_concave_polygon_shape(const Span<const Array> surfaces, bool prepare = false);
+ 
+ Ref<ConcavePolygonShape3D> create_concave_polygon_shape(
+ 		const Span<const Vector3f> positions,
+-		const Span<const int> indices
++		const Span<const int> indices,
++		bool prepare = false
+ );
+ 
+ // Create shape from a sub-region of a mesh surface (starting at 0).
+ Ref<ConcavePolygonShape3D> create_concave_polygon_shape(
+ 		const Array &surface_arrays,
+ 		const unsigned int vertex_count,
+-		const unsigned int index_count
++		const unsigned int index_count,
++		bool prepare = false
+ );
+ 
+ } // namespace zylann::godot
 diff --git a/util/tasks/time_spread_task_runner.cpp b/util/tasks/time_spread_task_runner.cpp
 index 52f25d6a..b8bac7fc 100644
 --- a/util/tasks/time_spread_task_runner.cpp

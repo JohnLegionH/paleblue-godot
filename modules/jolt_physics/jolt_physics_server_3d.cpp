@@ -173,6 +173,15 @@ real_t JoltPhysicsServer3D::shape_get_margin(RID p_shape) const {
 	return (real_t)shape->get_margin();
 }
 
+void JoltPhysicsServer3D::shape_set_data_prepared(RID p_shape, const Variant &p_data) {
+	JoltShape3D *shape = shape_owner.get_or_null(p_shape);
+	ERR_FAIL_NULL(shape);
+
+	shape->set_data(p_data);
+	// The shape builds itself under its own lock, once, and keeps the result: adding it to a body later finds it built.
+	shape->try_build();
+}
+
 real_t JoltPhysicsServer3D::shape_get_custom_solver_bias(RID p_shape) const {
 	const JoltShape3D *shape = shape_owner.get_or_null(p_shape);
 	ERR_FAIL_NULL_V(shape, 0.0);

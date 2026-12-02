@@ -112,8 +112,16 @@ void JoltConcavePolygonShape3D::set_data(const Variant &p_data) {
 	const Variant maybe_back_face_collision = data.get("backface_collision", Variant());
 	ERR_FAIL_COND(maybe_back_face_collision.get_type() != Variant::BOOL);
 
-	faces = maybe_faces;
-	back_face_collision = maybe_back_face_collision;
+	const PackedVector3Array new_faces = maybe_faces;
+	const bool new_back_face_collision = maybe_back_face_collision;
+
+	// The same data again (the same array, not a copy of it) leaves a shape that is already built as it is.
+	if (jolt_ref != nullptr && new_faces.ptr() == faces.ptr() && new_faces.size() == faces.size() && new_back_face_collision == back_face_collision) {
+		return;
+	}
+
+	faces = new_faces;
+	back_face_collision = new_back_face_collision;
 
 	aabb = _calculate_aabb();
 

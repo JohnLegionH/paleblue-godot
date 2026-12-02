@@ -92,6 +92,14 @@ public:
 
 	virtual real_t shape_get_custom_solver_bias(RID p_shape) const = 0;
 
+	// Sets the shape's data as shape_set_data() does and also builds the server's own form of the shape at once, on
+	// the calling thread, so that adding the shape to a body later does not have to. It is for a shape that no body
+	// or area uses yet, and it may be called from any thread, also when the server runs on a thread of its own: the
+	// caller sees to it that nothing else changes this shape at the same time. A later shape_set_data() with the
+	// same data leaves the built form as it is. A server that builds shapes when a body first uses them just sets
+	// the data (the default).
+	virtual void shape_set_data_prepared(RID p_shape, const Variant &p_data) { shape_set_data(p_shape, p_data); }
+
 	/* SPACE API */
 
 	virtual RID space_create() = 0;

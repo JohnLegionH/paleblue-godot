@@ -107,6 +107,8 @@ public:
 	FUNC1RC(PS3DE::ShapeType, shape_get_type, RID);
 	FUNC1RC(Variant, shape_get_data, RID);
 	FUNC1RC(real_t, shape_get_custom_solver_bias, RID);
+	// Direct, as the shape creation above: for a shape nothing else uses yet, see PhysicsServer3D.
+	virtual void shape_set_data_prepared(RID p_shape, const Variant &p_data) override { server_name->shape_set_data_prepared(p_shape, p_data); }
 #if 0
 	//these work well, but should be used from the main thread only
 	bool shape_collide(RID p_shape_A, const Transform &p_xform_A, const Vector3 &p_motion_A, RID p_shape_B, const Transform &p_xform_B, const Vector3 &p_motion_B, Vector3 *r_results, int p_result_max, int &r_result_count) {

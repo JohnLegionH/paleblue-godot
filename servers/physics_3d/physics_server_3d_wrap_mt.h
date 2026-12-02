@@ -32,8 +32,8 @@
 
 #include "core/object/worker_thread_pool.h"
 #include "core/os/thread.h"
-#include "core/templates/safe_refcount.h"
 #include "core/templates/command_queue_mt.h"
+#include "core/templates/safe_refcount.h"
 #include "servers/physics_3d/physics_server_3d.h"
 
 #define ASYNC_COND_PUSH (Thread::get_caller_id() != server_thread && !(doing_sync.is_set() && Thread::is_main_thread()))
